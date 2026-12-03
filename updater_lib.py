@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -56,6 +57,40 @@ PRIVATE_FILES = (
     'accounts.csv', '监控规则.json', '变量排序.json', '窗口位置.json',
     '关闭方式.json', '渲染模式.json', '运行参数.json', '登录缓存',
 )
+
+# ---- macOS 不接受被更新包覆盖的文件 ----------------------------------------
+# 现在的更新包（私密通道）是 Windows 版打的，Mac 装它有两类东西不能要：
+#   ① main.js —— 包内是 Windows 版（PowerShell toast + 协议激活 + 单实例锁，
+#      托盘也不认 build/tray.png）。覆盖后「点通知回不到软件，打开的是脚本编辑器」，
+#      菜单栏托盘会变成 256×256 的大方块。Mac 版 main.js 由 Mac 端单独同步，
+#      业务改动（如窗口重建、右键菜单）也随同步一起下来。
+#   ② 用户数据 —— 私密包会带上账号表、监控规则、登录缓存等。覆盖等于把用户
+#      自己在 Mac 上加的账号和规则清掉，这类文件只能由用户自己改。
+# 其余程序文件（ui/后端/排序/更新模块等）照常更新，这是更新的主体价值。
+if sys.platform == 'darwin':
+    MAC_SKIP_FILES = {'main.js'}
+    MAC_SKIP_DATA = {'accounts.csv', '监控规则.json', '变量排序.json',
+                     '窗口位置.json', '关闭方式.json', '渲染模式.json', '运行参数.json'}
+    MAC_SKIP_DIRS = ('登录缓存/',)
+else:
+    MAC_SKIP_FILES = set()
+    MAC_SKIP_DATA = set()
+    MAC_SKIP_DIRS = ()
+
+# 少数文件「包内是 Windows 版才跳过，是跨平台版就放行」——靠内容里有没有那行平台判断当凭据。
+# watch_engine.py 两端只差 REC_SUFFIX 一处：带 sys.platform 判断的包对 Mac 是正确的；
+# 2026-11-24 及以前的包还是 Windows 写法（拼 '-主机名'），装上去会让之后新写的
+# 监控记录变成 监控记录_2026-11.csv-主机名，与已有历史文件割裂，所以要跳过。
+MAC_GUARD_MARK = ({'watch_engine.py': b"sys.platform == 'darwin'"}
+                  if sys.platform == 'darwin' else {})
+
+
+def mac_skip(rel):
+    """macOS 上这个相对路径是否无条件跳过（Windows 恒为 False，行为与本改动前一致）。"""
+    rel = str(rel or '').replace('\\', '/')
+    if rel in MAC_SKIP_FILES or rel in MAC_SKIP_DATA:
+        return True
+    return any(rel.startswith(d) for d in MAC_SKIP_DIRS)
 
 VERSION_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)$')
 SHA_RE = re.compile(r'^[a-fA-F0-9]{64}$')
@@ -451,14 +486,26 @@ def _install_worker():
         # 解压前先看清单：任何一个成员路径不合法就整个拒绝，不写安装目录
         with zipfile.ZipFile(zpath) as z:
             members = []
+            skipped = []          # macOS 上按平台/用户数据规则跳过的成员，记进状态便于排查
             for info in z.infolist():
                 if info.is_dir():
                     continue
                 rel = safe_rel(info.filename)
                 if not rel or not is_allowed_file(rel, m['channel']):
                     raise ValueError('更新包里有不允许覆盖的文件：' + str(info.filename))
+                if mac_skip(rel):
+                    skipped.append(rel)
+                    continue
+                # 需按内容判断的文件：包内还是 Windows 写法就跳过（见 MAC_GUARD_MARK 说明）
+                mark = MAC_GUARD_MARK.get(rel)
+                if mark is not None and mark not in z.read(info):
+                    skipped.append(rel)
+                    continue
                 members.append((rel, info))
             total = len(members)
+            if not members:
+                raise ValueError('更新包里全是 macOS 不适用的文件（' + '、'.join(skipped)
+                                 + '），本次没有可更新的内容')
             _set(phase='extract', pct=-1, done=0, total=total, text='正在解出更新文件')
             stage = os.path.join(tmp, 'new')
             for i, (rel, info) in enumerate(members, 1):
@@ -494,11 +541,14 @@ def _install_worker():
         state['appliedAt'] = time.time()
         state['backupDir'] = backup
         state['lastInstall'] = {'ok': True, 'running': False, 'version': m['version'],
-                                'files': total, 'backupDir': backup, 'at': time.time()}
+                                'files': total, 'skipped': skipped,
+                                'backupDir': backup, 'at': time.time()}
         write_state(state)
         _set(running=False, ok=True, pct=100, needRestart=True,
              version=m['version'], text='更新完成，请重启程序')
         print('[更新] 已替换到 v{}，备份在 {}'.format(m['version'], backup))
+        if skipped:
+            print('[更新] macOS 上跳过（不覆盖）：' + '、'.join(skipped))
     except Exception as e:
         _set(running=False, ok=False, error=str(e), text='更新失败')
         try:

@@ -303,6 +303,24 @@
   .hchip{height:26px;padding:0 10px;border-radius:13px;border:1px solid #E1E4E9;background:#fff;color:#3A4048;font-size:11.5px;cursor:pointer;margin:0 6px 6px 0;display:inline-flex;align-items:center;gap:5px}
   .hchip .sw{width:9px;height:9px;border-radius:50%;flex:none}
   .hchip.on{border-color:#2F6BFF;background:#EAF1FE;color:#2F6BFF}
+  /* 历史页变量搜索台：固定在折线图上方，输入即过滤完整变量清单 */
+  .hvbar{flex:none;padding:8px 12px 4px;display:flex;align-items:center;gap:6px;border-bottom:1px solid #EEF0F3}
+  .hvbar input{flex:1;height:28px;border:1px solid #E1E4E9;border-radius:7px;padding:0 9px;font-size:12px;color:#3A4048;outline:none;min-width:0}
+  .hvbar input:focus{border-color:#2F6BFF}
+  .hvbar .hvc{font-size:11px;color:#8A9099;white-space:nowrap}
+  .hvbar .hvc.bad{color:#E5484D}
+  .hvbar button{height:28px;border:none;background:#EFF1F4;color:#5A6472;border-radius:7px;padding:0 9px;font-size:11.5px;cursor:pointer;white-space:nowrap}
+  .hvbar button:hover{background:#E4E8EE}
+  .hvlist{flex:none;max-height:190px;overflow-y:auto;padding:4px 12px 8px;border-bottom:1px solid #EEF0F3;display:none}
+  .hvlist.on{display:block}
+  .hvrow{display:flex;align-items:center;gap:8px;font-size:11.5px;color:#3A4048;padding:4px 6px;border-radius:5px;cursor:pointer}
+  .hvrow:hover{background:#F4F6F9}
+  .hvrow.on{background:#EAF1FE;color:#2F6BFF}
+  .hvrow .sw{width:9px;height:9px;border-radius:50%;flex:none}
+  .hvrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hvrow .u{color:#8A9099;font-size:11px}
+  .hvnone{font-size:11.5px;color:#8A9099;padding:8px 6px}
+  /* 搜索词只在清单里过滤，已画出来的 chip 保持不动 */
   #histBody{padding:8px;display:block}
   .hwrap{width:100%;height:100%;display:flex;flex-direction:column}
   .hchart{flex:1;min-height:0;position:relative}
@@ -3686,7 +3704,90 @@
 
   // ---------- 历史数据页（折线图） ----------
   var HCUR = null, HISTDATA = null, HSEL = [], HNAMES = [];
+  var HALLVARS = [];          // 后端返回的完整变量清单（[{name,unit}]），搜索用
+  var HVQ = '', HVMAX = 200;  // 搜索词 / 清单最多列出多少条（防一次铺几百个卡顿）
+  var HVMODE = 'multi';       // 单选 / 多选：单选只画一条，多选最多 4 条
   var HCOLORS = ['#2F6BFF', '#E5484D', '#12A150', '#C77700', '#8E4EC6', '#008EA0'];
+
+  /* 变量清单筛选（纯函数：不碰 DOM，单独可测）。
+     输入完整变量清单、已选曲线、搜索词、显示上限；
+     输出 {list, matched, total, truncated}。搜索词大小写不敏感、按子串匹配。 */
+  function hvarFilter(allVars, selected, query, limit) {
+    var arr = allVars || [], sel = selected || [];
+    var q = String(query || '').trim().toLowerCase();
+    var chosen = {}, i;
+    for (i = 0; i < sel.length; i++) chosen[sel[i]] = true;
+    var out = [], matched = 0;
+    for (i = 0; i < arr.length; i++) {
+      var nm = arr[i].name || '';
+      if (q && String(nm).toLowerCase().indexOf(q) < 0) continue;
+      matched++;
+      if (out.length >= limit) continue;
+      out.push({ name: nm, unit: arr[i].unit || '', on: !!chosen[nm] });
+    }
+    return { list: out, matched: matched, total: arr.length, truncated: matched > out.length };
+  }
+  /* 点变量后的选中集（纯函数，单独可测）：
+     mode=single → 只留这一个（再点同一个也保持单选，不取消成 0 条）；
+     mode=multi  → 加入/移出，最多 max 条；已在里面且只有一条时不动（至少留一条）。 */
+  function hvarPick(selected, name, mode, max) {
+    var out = (selected || []).slice(), cap = max || 4;
+    if (mode === 'single') return { list: [name], changed: out.length !== 1 || out[0] !== name, reload: true };
+    var k = out.indexOf(name);
+    if (k >= 0) {
+      if (out.length <= 1) return { list: out, changed: false, reload: false };
+      out.splice(k, 1);
+      return { list: out, changed: true, reload: false };   // 移出：series 里还有数据，不用重拉
+    }
+    out.push(name);
+    if (out.length > cap) out.shift();
+    return { list: out, changed: true, reload: true };      // 加入：要重新拉这个变量的数据
+  }
+  /* 只拉新增变量：从 selected 里挑出还没在 loaded（HISTDATA.series 里已有数据的变量）。
+     平台限流按「请求次数」算（同一台每 3 秒一发，第 6 次就被拒 5144），
+     所以已加载的变量绝不再拉；选中但没数据的才需要去平台取。保序去重。 */
+  function hvarNeed(loaded, selected) {
+    var have = {}, out = [];
+    (loaded || []).forEach(function (n) { have[n] = 1; });
+    (selected || []).forEach(function (n) {
+      if (!have[n] && out.indexOf(n) < 0) out.push(n);
+    });
+    return out;
+  }
+  /* 增量拉取结果并回：只把新拉到的非空 series 合进来。
+     空的（被限流/该时段无数据）不覆盖已有数据，避免把画好的曲线抹掉。 */
+  function hvarMerge(oldS, newS) {
+    var out = {}, k;
+    for (k in (oldS || {})) if (Object.prototype.hasOwnProperty.call(oldS, k)) out[k] = oldS[k];
+    for (k in (newS || {})) {
+      if (!Object.prototype.hasOwnProperty.call(newS, k)) continue;
+      var arr = newS[k];
+      if (arr && arr.length) out[k] = arr;
+    }
+    return out;
+  }
+  /* 点选变量后搜索台是否保持展开（纯函数，单独可测）：
+     multi → 保留搜索词和结果清单，方便在同一批结果里接着点下一个；
+     single → 选完收起（只画一条曲线，清单挡着折线图）；
+     keep=false → 用户主动清空/切单选，优先收起。 */
+  function hvarStayOpen(mode, keep) {
+    return keep !== false && mode !== 'single';
+  }
+  var HV_FOCUS = false, HV_CARET = null;   // paintHist 重建 DOM 后把焦点/光标还给搜索框
+  function hvarCloseSearch(focusInput) {
+    HVQ = ''; HV_FOCUS = false; HV_CARET = null;
+    var inp = $('#histVarQ');
+    if (inp) { inp.value = ''; if (focusInput) inp.focus(); else inp.blur(); }
+    histVarFilter();
+  }
+  function histRestoreVarQ() {
+    var inp = $('#histVarQ');
+    if (!inp || !HV_FOCUS) return;
+    HV_FOCUS = false;
+    inp.focus();
+    var c = HV_CARET || [HVQ.length, HVQ.length];
+    try { inp.setSelectionRange(c[0], c[1]); } catch (e) {}
+  }
 
   // ---------- 变量置顶（数据监控 / 历史数据 / 巡站截图三处共用一套规则） ----------
   // 旧版历史页用正则分级（水电温同级），数据监控直接照抄平台返回顺序，截图另有一套
@@ -3764,12 +3865,17 @@
       : '<div class="phold">正在拉取「' + esc(HCUR.name) + '」的历史数据…<br><span style="font-size:12px;color:#8A9099">时间范围越长耗时越久（近 30 天约 20 秒），请稍候</span></div>';
     $('#histMeta').textContent = '';
     var hours = parseInt($('#hRange').value, 10) || 24;
+    /* 带上用户挑过的变量：刷新/切数据源后不能把这些变量丢了又退回默认 6 个。
+       没挑过时不传，后端按温度优先规则挑默认变量。 */
+    var qsVars = HSEL.length ? '&vars=' + encodeURIComponent(HSEL.join('|')) : '';
     api('/api/watchhist?account=' + encodeURIComponent(HCUR.acc)
-      + '&no=' + encodeURIComponent(HCUR.no) + '&hours=' + hours + '&src=' + src)
+      + '&no=' + encodeURIComponent(HCUR.no) + '&hours=' + hours + '&src=' + src + qsVars)
       .then(function (j) {
         if (!HCUR) return;
         if (!j || !j.ok) { body.innerHTML = '<div class="phold">' + esc((j && j.msg) || '历史数据获取失败') + '</div>'; return; }
         HISTDATA = j;
+        // 后端已把设备全部变量返回在 vars 里；保存下来供搜索，别再用截断后的 series 当全集
+        HALLVARS = (j.vars || []).slice();
         if (!HSEL.length) {
           HSEL = varSort(Object.keys(j.series || {}).filter(function (n) { return (j.series[n] || []).length; })).slice(0, 2);
         }
@@ -3784,6 +3890,92 @@
     else { HSEL.push(n); if (HSEL.length > 4) HSEL.shift(); }
     paintHist();
   }
+  /* 搜索台：全部变量来自后端 j.vars，搜索只在这里过滤，不重新拉数据。
+     清单默认收起，输入搜索词才展开——否则几百个变量会把折线图挤没了。 */
+  function histVarFilter() {
+    var inp = $('#histVarQ'), box = $('#histVarList'), cnt = $('#histVarCount');
+    if (!inp || !box) return;
+    HVQ = inp.value || '';
+    var r = hvarFilter(HALLVARS, HSEL, HVQ, HVMAX);
+    var hasQ = !!HVQ.trim();
+    box.classList.toggle('on', hasQ);
+    var rows = r.list.map(function (v, i) {
+      var k = HSEL.indexOf(v.name);
+      var color = k >= 0 ? HCOLORS[k % HCOLORS.length] : '#C9CED6';
+      return '<div class="hvrow' + (k >= 0 ? ' on' : '') + '" onclick="histVarPick(\'' + esc(v.name).replace(/'/g, "\\'") + '\')">'
+        + '<span class="sw" style="background:' + color + '"></span>'
+        + '<span class="nm">' + esc(v.name) + '</span>'
+        + '<span class="u">' + esc(v.unit) + '</span>'
+        + (k >= 0 ? '<span>✓</span>' : '') + '</div>';
+    }).join('');
+    box.innerHTML = r.matched ? rows : (hasQ ? '<div class="hvnone">没有匹配「' + esc(HVQ.trim()) + '」的变量，换个关键词试试</div>' : '');
+    if (cnt) {
+      cnt.textContent = hasQ ? (r.matched ? r.matched + ' / ' + r.total + ' 个' : '无匹配 · ' + r.total)
+        : (HALLVARS.length ? HALLVARS.length + ' 个变量' : '');
+      cnt.classList.toggle('bad', !!(hasQ && !r.matched));
+    }
+  }
+  function histVarClear() {
+    hvarCloseSearch(true);           // 清空后仍把焦点留在搜索框，方便重新输入
+  }
+  /* 点清单里的变量：按当前模式决定单选替换还是多选加/减。
+     旧版点一个变量就 renderHist() 带全部 HSEL 整段重拉，连点几个就撞平台限流（5144）。
+     现在只把「还没数据」的变量送进批量队列，一次请求拉回后并进已有 series；
+     已加载的变量（含移出/单选切回）只重画，不发请求。 */
+  function histVarPick(name) {
+    var r = hvarPick(HSEL, name, HVMODE, 4);
+    if (!r.changed) return;
+    HSEL = r.list;
+    if (hvarStayOpen(HVMODE)) {
+      HV_FOCUS = true;                      // 重画后把焦点/光标还给搜索框
+    } else {
+      hvarCloseSearch();                    // 单选只画一条，收起清单让出折线图空间
+    }
+    var loaded = (HISTDATA && HISTDATA.series) ? Object.keys(HISTDATA.series) : [];
+    var need = hvarNeed(loaded, HSEL);
+    if (!need.length) { paintHist(); return; }
+    histFetchNew(need);                   // 只拉新增，队列会把连点合并成一批
+  }
+  /* 待拉队列：连点多个变量时攒在 HV_PEND 里，180ms 内的点选合并成一次请求。
+     平台限流只按请求次数算，把 N 次点选压成 1 次请求是省请求的关键。 */
+  var HV_PEND = [], HV_TIMER = null;
+  function histFetchNew(names) {
+    (names || []).forEach(function (n) { if (HV_PEND.indexOf(n) < 0) HV_PEND.push(n); });
+    if (HV_TIMER) clearTimeout(HV_TIMER);
+    HV_TIMER = setTimeout(function () {
+      HV_TIMER = null;
+      var batch = HV_PEND.slice(); HV_PEND = [];
+      if (!batch.length || !HCUR) return;
+      var srcEl = $('#hSrc'), src = srcEl ? srcEl.value : 'local';
+      var hours = parseInt($('#hRange').value, 10) || 24;
+      api('/api/watchhist?account=' + encodeURIComponent(HCUR.acc)
+        + '&no=' + encodeURIComponent(HCUR.no) + '&hours=' + hours + '&src=' + src
+        + '&vars=' + encodeURIComponent(batch.join('|')))
+        .then(function (j) {
+          if (!HCUR) return;
+          if (!j || !j.ok) {
+            HV_FOCUS = false;
+            toast('变量数据拉取失败：' + ((j && j.msg) || '未知错误'));
+            return;
+          }
+          HISTDATA = HISTDATA || j;
+          HISTDATA.series = hvarMerge(HISTDATA.series, j.series || {});
+          paintHist();
+        });
+    }, 180);
+  }
+  function histVarToggleMode() {
+    HVMODE = HVMODE === 'single' ? 'multi' : 'single';
+    var btn = $('#histVarMode');
+    if (btn) btn.textContent = HVMODE === 'single' ? '单选' : '多选';
+    if (!hvarStayOpen(HVMODE)) hvarCloseSearch();   // 单选不留搜索清单
+    // 切到单选时，如果当前画了多条，只保留第一条，避免界面上「单选」却有多条曲线。
+    // 保留的这条必然已在 series 里，直接重画即可，不发请求（整段重拉会撞平台限流）
+    if (HVMODE === 'single' && HSEL.length > 1) {
+      HSEL = HSEL.slice(0, 1);
+      paintHist();
+    }
+  }
   function paintHist() {
     var j = HISTDATA, body = $('#histBody');
     if (!j || !body) return;
@@ -3791,21 +3983,39 @@
     var names = varSort(Object.keys(series).filter(function (n) { return (series[n] || []).length; }));
     HSEL = varSort(HSEL);                 // 已选曲线顺序与 chips 一致
     HNAMES = names;
+    /* 搜索台始终画出来：即使这个时间段没数据，也能搜完整变量清单挑着看。
+       有数据时下面接 chips + 折线图；没数据时搜索台照样在，下面给提示。 */
+    var unitOf = {};
+    HALLVARS.forEach(function (v) { unitOf[v.name] = v.unit || ''; });
+    if (HV_FOCUS) {                        // 重建 DOM 前先记下光标，重画后原地还给搜索框
+      var qEl = $('#histVarQ');
+      if (qEl) HV_CARET = [qEl.selectionStart, qEl.selectionEnd];
+    }
+    var hvbar = '<div class="hvbar"><input id="histVarQ" type="text" placeholder="搜索变量名…" spellcheck="false"'
+      + ' autocomplete="off" value="' + esc(HVQ) + '" oninput="histVarFilter()">'
+      + '<span class="hvc" id="histVarCount"></span>'
+      + '<button type="button" id="histVarMode" onclick="histVarToggleMode()" title="切换单选/多选">'
+      + (HVMODE === 'single' ? '单选' : '多选') + '</button>'
+      + '<button type="button" onclick="histVarClear()" title="清空搜索">✕</button></div>'
+      + '<div class="hvlist" id="histVarList"></div>';
     if (!names.length) {
-      body.innerHTML = '<div class="phold">「' + esc(HCUR.name) + '」在这个时间段没有历史数据。<br>设备未上报或平台未存储。</div>';
+      body.innerHTML = '<div class="hwrap">' + hvbar
+        + '<div class="phold">「' + esc(HCUR.name) + '」在这个时间段没有历史数据。<br>设备未上报或平台未存储。</div></div>';
       $('#histMeta').textContent = '';
+      histVarFilter();
+      histRestoreVarQ();
       return;
     }
-    var unitOf = {};
-    (j.vars || []).forEach(function (v) { unitOf[v.name] = v.unit || ''; });
     var chips = names.map(function (n, i) {
       var last = series[n][series[n].length - 1];
       return '<button class="hchip' + (HSEL.indexOf(n) >= 0 ? ' on' : '') + '" onclick="histToggleI(' + i + ')">'
         + '<span class="sw" style="background:' + HCOLORS[i % HCOLORS.length] + '"></span>'
         + esc(n) + (last ? ' ' + esc(last[1]) + esc(unitOf[n] || '') : '') + '</button>';
     }).join('');
-    body.innerHTML = '<div class="hwrap"><div class="htop">' + chips + '</div>'
+    body.innerHTML = '<div class="hwrap">' + hvbar + '<div class="htop">' + chips + '</div>'
       + '<div class="hchart"><canvas id="histCanvas"></canvas></div></div>';
+    histVarFilter();   // 恢复搜索态（paintHist 重建 DOM 会清掉输入框）
+    histRestoreVarQ();
     /* 标题栏标注「数据自 月-日 时:分」：本地记录还没攒够所选范围时，
        曲线靠右显示，不标一句用户会以为图画错了 */
     var dmin = Infinity;
@@ -3826,6 +4036,29 @@
   function fmtTs(ms) {
     var d = new Date(ms), p = function (n) { return ('0' + n).slice(-2); };
     return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  /* 悬浮提示选点（纯函数，单独可测）：
+     旧写法按二维直线距离找最近点，多条曲线叠一起时，旁边曲线一个尖峰
+     可能比鼠标正下方的点更近，提示就跳到几十像素之外——看着就是数据点和鼠标错位。
+     现在先限定鼠标附近 radius 的方框，再按横向（时间）就近吸附；
+     横向同距才用纵向裁决。返回原对象，变量/时刻/数值都能核对。 */
+  function histPickPoint(pts, mx, my, radius) {
+    var r = radius || 26, best = null, bdx = Infinity, bdy = Infinity;
+    for (var i = 0; i < (pts || []).length; i++) {
+      var p = pts[i], dx = Math.abs(p.x - mx), dy = Math.abs(p.y - my);
+      if (dx > r || dy > r) continue;
+      if (dx < bdx - 0.5 || (Math.abs(dx - bdx) <= 0.5 && dy < bdy)) {
+        best = p; bdx = dx; bdy = dy;
+      }
+    }
+    return best;
+  }
+  /* 提示框位置（纯函数）：跟着鼠标走，靠边夹紧；顶部至少留 2px。 */
+  function histTipPos(mx, my, tw, w) {
+    return {
+      left: Math.min(Math.max(4, mx + 10), Math.max(4, w - tw - 4)),
+      top: Math.max(2, my - 36)
+    };
   }
   function drawHist(series) {
     var cv = $('#histCanvas'); if (!cv) return;
@@ -4001,18 +4234,20 @@
         var G = HIST_GEO;
         if (!G || !G.pts.length) { hide(); return; }
         var r = cv.getBoundingClientRect();
-        var mx2 = ev.clientX - r.left, my = ev.clientY - r.top, best = null, bd = 26;
-        for (var q = 0; q < G.pts.length; q++) {
-          var p = G.pts[q], dx = p.x - mx2, dy = p.y - my, d2 = dx * dx + dy * dy;
-          if (d2 < bd * bd) { bd = Math.sqrt(d2); best = p; }
-        }
+        /* 画面被缩放时 rect 尺寸和 clientWidth 不是一回事，先统一到画布坐标；
+           提示框也是画布里的绝对定位，不能拿 rect 的像素数直接当 left。 */
+        var sx = cv.clientWidth ? r.width / cv.clientWidth : 1;
+        var sy = cv.clientHeight ? r.height / cv.clientHeight : 1;
+        var mx2 = (ev.clientX - r.left) / sx, my = (ev.clientY - r.top) / sy;
+        // 按时间横向就近吸附：鼠标在哪个时刻就报哪个点，不让旁边曲线的尖峰抢走提示
+        var best = histPickPoint(G.pts, mx2, my, 26);
         if (!best) { hide(); return; }
         tip.innerHTML = '<b>' + esc(best.n) + '</b> ' + esc(best.v) + esc(best.u)
           + '<span class="htime">' + fmtTs(best.t) + '</span>';
         tip.style.display = 'block';
-        var tw = tip.offsetWidth;
-        tip.style.left = Math.min(Math.max(4, best.x + 10), r.width - tw - 4) + 'px';
-        tip.style.top = Math.max(2, best.y - 36) + 'px';
+        var tp = histTipPos(mx2, my, tip.offsetWidth, cv.clientWidth);
+        tip.style.left = tp.left + 'px';
+        tip.style.top = tp.top + 'px';
         mk.style.display = 'block'; mk.style.background = best.c;
         mk.style.left = (best.x - 3.5) + 'px'; mk.style.top = (best.y - 3.5) + 'px';
       });
@@ -5095,6 +5330,13 @@
   window.loadAccounts = loadAccounts;
   window.checkAccCfg = checkAccCfg;
   window.histToggleI = histToggleI;
+  window.histVarFilter = histVarFilter;
+  window.histVarPick = histVarPick;
+  window.histVarClear = histVarClear;
+  window.histVarToggleMode = histVarToggleMode;
+  window.hvarFilter = hvarFilter;      // 回归测试直接验纯函数
+  window.hvarPick = hvarPick;
+  window.__histVars = function () { return { all: HALLVARS, sel: HSEL, q: HVQ }; };
   window.fetchOne = fetchOne;
   window.setView = setView;
   // ---- 右键菜单（Electron 主进程 context-menu 事件里按坐标回调这两个）----

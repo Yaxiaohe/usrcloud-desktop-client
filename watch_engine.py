@@ -27,6 +27,7 @@ import random
 import threading
 import time
 import socket
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
@@ -82,8 +83,10 @@ try:
     _HOSTNAME = socket.gethostname() or ''
 except Exception:
     _HOSTNAME = ''
-# 多机同目录时按主机名区分（对齐 Mac 版现状；不带后缀则与 Mac 版命名不一致、两台 Windows 同目录会冲突）
-REC_SUFFIX = ('-' + _HOSTNAME) if _HOSTNAME else ''
+# 文件名后缀按平台走，两端共用这一份源码就能各自正确：
+#   macOS   → 空后缀，沿用 监控记录_YYYY-MM.csv，不孤立用户已有的历史文件；
+#   Windows → '-主机名'，同一目录下多台机器各自成一个文件，互不覆盖。
+REC_SUFFIX = '' if sys.platform == 'darwin' else (('-' + _HOSTNAME) if _HOSTNAME else '')
 
 DEFAULT_INTERVAL = 900          # 15 分钟
 RATE_PER_SEC = 3.0              # 令牌桶平均速率（请求/秒）
