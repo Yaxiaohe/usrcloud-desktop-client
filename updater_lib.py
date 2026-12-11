@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
 PUBLIC_FILES = (
     'main.js', 'preload.js', 'updater_core.js', 'updater_lib.py', 'updater.js',
     'gpu_mode.js', 'package.json',
-    'run_usrcloud.py', 'usr_control.py', 'varsort.py',
+    'run_usrcloud.py', 'usr_control.py', 'varsort.py', 'pinstore.py',
     'watch_engine.py', 'webui_server.py',
     'ui/index.html', 'build/icon.ico', 'build/icon.png',
     # macOS 专属资源：菜单栏托盘小图（含 Retina）与 Dock 大图标。
@@ -55,7 +55,7 @@ PUBLIC_FILES = (
 # 私密通道额外允许：账号表 + 用户配置 + 登录缓存（只放 json）
 PRIVATE_FILES = (
     'accounts.csv', '监控规则.json', '变量排序.json', '窗口位置.json',
-    '关闭方式.json', '渲染模式.json', '运行参数.json', '登录缓存',
+    '关闭方式.json', '渲染模式.json', '运行参数.json', '置顶站点.json', '登录缓存',
 )
 
 # ---- macOS 不接受被更新包覆盖的文件 ----------------------------------------
@@ -70,7 +70,8 @@ PRIVATE_FILES = (
 if sys.platform == 'darwin':
     MAC_SKIP_FILES = {'main.js'}
     MAC_SKIP_DATA = {'accounts.csv', '监控规则.json', '变量排序.json',
-                     '窗口位置.json', '关闭方式.json', '渲染模式.json', '运行参数.json'}
+                     '窗口位置.json', '关闭方式.json', '渲染模式.json', '运行参数.json',
+                     '置顶站点.json'}
     MAC_SKIP_DIRS = ('登录缓存/',)
 else:
     MAC_SKIP_FILES = set()

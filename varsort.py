@@ -17,9 +17,15 @@ v1.3 之前三处各自排序：
 
 匹配口径
 ------------------------------------------------------------------
-· 变量名**完全等于**关键词的排第一段（按规则顺序）；
-· 只是**包含**关键词的排第二段（也按规则顺序）——「出水温度」不会因为
-  「风机化霜出水温度1」也含这三个字就被它挤到后面去（2026-10-26 报的交错问题）；
+关键词的写法和「异常提醒 → 添加规则」的三个输入框是同一套判定符
+（2026-12-11 统一，前后端共用 parse_key/match_key）：
+· 空 或 *  → 全部；
+· =名字    → 一字不差；
+· 带 *     → 按 * 切段，命中任一段就算；
+· 其余     → 名字里含这几个字。
+
+名次分两段：精确命中排第一段（按规则顺序），其余命中排第二段（也按规则顺序）。
+「出水温度」不会因为「风机化霜出水温度1」也含这三个字就被挤到后面去。
 · 带 修正/原值/设定/系数/补偿/偏置 的一律不参与置顶（这些是工程参数、
   设定值、修正量，不是读数）；
 · 大小写不敏感（英文关键词也能用，如 t1）。
@@ -121,6 +127,49 @@ def skip_name(name):
     return any(w in str(name or '') for w in SKIP_WORDS)
 
 
+def parse_key(raw):
+    """关键词里的判定符怎么读（零依赖纯函数，边界见 test_pinned_edit.py）。
+
+    和 watch_engine.parse_name / 前端 __ruleParse 逐条同实现：
+      空 或 *  → (*, False, 'all')
+      =名字   → (名字, True, 'exact')；只写 = 或 =* 退回全部
+      带 *    → (原文, False, 'frag')
+      其余    → (原文, False, 'contains')
+    """
+    v = str(raw or '').strip()
+    if not v or v == '*':
+        return '*', False, 'all'
+    if v.startswith('='):
+        nm = v[1:].strip()
+        return (nm, True, 'exact') if nm and nm != '*' else ('*', False, 'all')
+    if '*' in v:
+        return v, False, 'frag'
+    return v, False, 'contains'
+
+
+def match_key(key, name):
+    """关键词对名字的命中强度：2=精确（第一段）1=规则命中（第二段）0=不命中。"""
+    pat, _exact, mode = parse_key(key)
+    n = str(name or '').strip().lower()
+    p = str(pat).strip().lower()
+    if mode == 'all':
+        return 1
+    if not n:
+        return 0
+    if mode == 'exact':
+        return 2 if n == p else 0
+    if mode == 'frag':
+        # 段要 strip 后再判空：'* *' 这种全空片段按「全部」处理，
+        # 和 watch_engine.match_name / 前端 __ruleSplitFrag 保持同一口径。
+        segs = [s.strip() for s in p.split('*') if s.strip()]
+        if not segs:
+            return 1
+        return 1 if any(s in n for s in segs) else 0
+    if not p:
+        return 1
+    return 2 if n == p else (1 if p in n else 0)
+
+
 def rank(name, rules=None):
     """变量名 → 排序值。0 最靠前（第一条规则），未命中 = UNMATCHED。
 
@@ -132,17 +181,14 @@ def rank(name, rules=None):
     n = str(name or '')
     if not n or skip_name(n):
         return UNMATCHED
-    low = n.lower()
-    part = None                                  # 只是包含时的名次（取第一条命中的规则）
+    part = None                                  # 非精确命中时的名次（取第一条命中的规则）
     for i, r in enumerate(rules):
         if not r.get('on', True):
             continue
-        k = str(r.get('key') or '').strip().lower()
-        if not k:
-            continue
-        if low == k:                             # 完全等于：直接锁定最前一段
+        m = match_key(r.get('key'), n)
+        if m == 2:                               # 精确命中：直接锁定最前一段
             return i
-        if part is None and k in low:
+        if m == 1 and part is None:
             part = i
     return UNMATCHED if part is None else SEG + part
 

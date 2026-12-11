@@ -128,6 +128,29 @@ except Exception:                                        # pragma: no cover
     varsort = _VarSortFallback()
     print('[警告] 缺少 varsort.py，变量置顶退回内置默认规则')
 
+# 置顶站点：不能只存 localStorage——Electron 每次启动后端端口是随机的，
+# 页面 origin 跟着变，旧端口下的 localStorage 读不到，用户就会看到「保存后重开就没了」。
+# 和变量排序一样落本机文件；模块万一漏拷，兜底至少让接口可用（返回空，不拖垮后端）。
+try:
+    import pinstore
+except Exception:                                        # pragma: no cover
+    class _PinStoreFallback(object):
+        @staticmethod
+        def normalize(data):
+            return [x for x in (data or []) if isinstance(x, dict)
+                    and (x.get('no') or x.get('name'))][:60]
+
+        @staticmethod
+        def load():
+            return []
+
+        @staticmethod
+        def save(data):
+            return False
+
+    pinstore = _PinStoreFallback()
+    print('[警告] 缺少 pinstore.py，置顶站点无法跨重启保留')
+
 # 内置更新（检查新版 / 下载 / 备份 / 覆盖 / 进度）。
 # 和 varsort 一样留兜底：打包漏拷时只是设置页那块显示「不可用」，不能拖垮整个后端。
 try:
@@ -954,6 +977,9 @@ class Handler(BaseHTTPRequestHandler):
                 # 变量置顶规则：数据监控实时卡 / 巡站截图 / 历史数据三处共用
                 return self._json({'ok': True, 'rules': varsort.load(),
                                    'defaults': varsort.default_rules()})
+            if name == 'pins':
+                # 置顶站点：落在程序目录的 置顶站点.json，和后端端口无关
+                return self._json({'ok': True, 'pins': pinstore.load()})
             if name == 'notifypoll':
                 # Electron 壳每 5 秒轮询：有新异常/恢复事件时按设置做任务栏闪烁或系统通知
                 try:
@@ -1066,6 +1092,10 @@ class Handler(BaseHTTPRequestHandler):
                 print('[设置] 变量置顶规则 = {}'.format(
                     ' → '.join(r['key'] for r in rules if r.get('on')) or '（全部停用）'))
                 return self._json({'ok': True, 'rules': rules})
+            if name == 'pins':
+                # 置顶站点即时落盘：改完不用点「保存设置」，重启后照样在
+                ok = pinstore.save(body.get('pins'))
+                return self._json({'ok': ok, 'pins': pinstore.load()})
             if name == 'notifyhealth':
                 # Electron 壳投递系统通知后回报结果：
                 #   which=native（Electron 原生）/ ps（Windows PowerShell 直投）/ as（macOS AppleScript）

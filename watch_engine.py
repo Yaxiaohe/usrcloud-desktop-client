@@ -77,6 +77,9 @@ def progress_pct(stage, done=0, total=0, acc_done=0, acc_total=0,
                                          * frac(judge_done, judge_total)))
     return 0
 RULES_FILE = '监控规则.json'
+# 用户显式点的「暂停监控 / 开启监控」单独存一份，不混进监控规则.json：
+# 规则文件会被「保存规则」整包覆盖，暂停是运行状态，不该被改规则时顺手抹掉。
+STATE_FILE = '监控启停.json'
 HIST_DIR = '历史数据'           # 历史数据本地留档目录（每月一个 CSV）
 REC_PREFIX = '监控记录_'        # 巡检自动落盘的文件名前缀（区别于手动保存的）
 try:
@@ -89,6 +92,27 @@ except Exception:
 REC_SUFFIX = '' if sys.platform == 'darwin' else (('-' + _HOSTNAME) if _HOSTNAME else '')
 
 DEFAULT_INTERVAL = 900          # 15 分钟
+
+
+def enabled_from_state(data):
+    """落盘对象 → 用户设定的监控启停（零依赖纯函数，边界见 test_watch_pause.py）。
+
+    只有明确的 false/0/off/no 才是暂停；文件坏、缺字段、类型不对一律当开启。
+    理由：宁可多跑一轮，也不能因为一个坏文件把监控永久停掉还查不出原因。
+    """
+    if not isinstance(data, dict):
+        return True
+    v = data.get('enabled', True)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        # 空串是「没写值」，和文档一样退回开启；只有明确的否定词才算暂停。
+        return v.strip().lower() not in ('0', 'false', 'no', 'off')
+    return True
+
+
 RATE_PER_SEC = 3.0              # 令牌桶平均速率（请求/秒）
 RATE_BURST = 5                  # 令牌桶突发上限
 CONCURRENCY = 3                 # 巡检并发数（默认值；设置页的「并发线程」可覆盖，见 set_concurrency）
@@ -266,6 +290,7 @@ class WatchEngine:
     def __init__(self, base, log=None, concurrency=None):
         self.base = base
         self.rules_path = os.path.join(base, RULES_FILE)
+        self.enabled_path = os.path.join(base, STATE_FILE)
         self._log = log
         # 并发数：默认 CONCURRENCY；设置页改「并发线程」后由 set_concurrency 覆盖
         try:
@@ -308,7 +333,7 @@ class WatchEngine:
         self.rules = self._load_rules()
 
         self.state = {
-            'enabled': True,
+            'enabled': self._load_enabled(),
             'interval': DEFAULT_INTERVAL,
             'running': False,
             'baseline_done': False,
@@ -427,6 +452,28 @@ class WatchEngine:
             self._say('规则保存失败: {}'.format(repr(e)[:120]))
             return False
         return True
+
+    # ---------------- 启停状态（跨重启保留） ----------------
+
+    def _load_enabled(self):
+        """读用户上次显式点的启停；任何异常都退回默认开启。"""
+        try:
+            with open(self.enabled_path, encoding='utf-8') as f:
+                return enabled_from_state(json.load(f))
+        except Exception:
+            return True
+
+    def _save_enabled(self, on):
+        """原子写入，避免断电留下半个 JSON 把下次启动的判断搞坏。"""
+        try:
+            tmp = self.enabled_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'enabled': bool(on)}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.enabled_path)
+            return True
+        except Exception as e:
+            self._say('监控启停状态保存失败: {}'.format(repr(e)[:120]))
+            return False
 
     # ---------------- 账号 / 设备 ----------------
 
@@ -1256,6 +1303,7 @@ class WatchEngine:
         if self.state['running']:
             return False
         self.state['enabled'] = True
+        self._save_enabled(True)      # 手动巡检=显式恢复，重启后也别再自己暂停
         self.state['paused_reason'] = None
 
         def run():
@@ -1271,6 +1319,7 @@ class WatchEngine:
 
     def set_enabled(self, on):
         self.state['enabled'] = bool(on)
+        self._save_enabled(on)        # 用户点「暂停监控 / 开启监控」后重启仍保持
         if on:
             self.state['paused_reason'] = None
             if not self.state['baseline_done']:

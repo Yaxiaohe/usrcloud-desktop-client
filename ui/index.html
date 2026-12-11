@@ -398,6 +398,16 @@
   .vsrow .vsno{width:20px;color:#A3A9B2;font-size:11px;text-align:right;font-family:'Segoe UI',sans-serif}
   .vsrow .vsk{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .vsrow.off .vsk{color:#A3A9B2;text-decoration:line-through}
+  /* 行内编辑：输入框 + 实时命中提示竖着排，别把提示塞进横向 flex 行里 */
+  .vsedit{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  /* 输入行单独一层：输入框和 ✓/✕ 永远同一条线；提示条挂在它下面，撑高整行把后面的内容往下推 */
+  .vseditline{display:flex;align-items:center;gap:8px;min-width:0}
+  .vseditline input[type=text]{height:26px;border:1px solid #CBD9F5;border-radius:6px;
+    padding:0 8px;font-size:12.5px;color:#3A4048;background:#fff;flex:1;min-width:0}
+  .vsedit .pthint{margin-top:0}
+  /* 编辑行顶部对齐：提示条一出现，序号和输入框保持在第一行，不让按钮掉到提示文字那一行 */
+  .vsrow.editing, .pnrow.editing{align-items:flex-start}
+  .vsrow.editing .vsno, .pnrow.editing .pnno{height:26px;line-height:26px}
   /* 行内小按钮：变量置顶与置顶站点共用（.vsb 只在这两处出现） */
   .vsb{height:22px;padding:0 7px;font-size:11px;border-radius:5px;border:1px solid #E1E4E9;
        background:#fff;color:#5A6472;cursor:pointer;line-height:20px;flex:none}
@@ -849,14 +859,18 @@
         <div style="flex:1;min-width:0">
           <div class="vslist" id="vsList"><div class="vsempty">正在读取…</div></div>
           <div class="arow" style="margin-top:9px;flex-wrap:wrap">
-            <input type="text" id="vsNew" placeholder="关键词，如 出水温度" maxlength="24"
+            <input type="text" id="vsNew" data-edhint="var" placeholder="关键词，如 出水温度" maxlength="24"
+                   title="写几个字=名字里含这几个字；前面加 = ＝一字不差；带 * ＝片段匹配；填 * ＝全部"
                    style="width:190px;height:30px;border:1px solid #DDE1E6;border-radius:7px;padding:0 9px;font-size:12.5px"
+                   onfocus="ensureCatalog()" oninput="edHint(this,'var')"
                    onkeydown="if(event.key==='Enter'){event.preventDefault();vsAdd();}">
             <button type="button" class="btn" onclick="vsAdd()">添加并置顶</button>
             <button type="button" class="btn" onclick="vsReset()">恢复默认</button>
           </div>
+          <div id="vsNewHint" class="pthint" style="margin-top:2px"></div>
           <p class="ahint" style="margin:8px 0 0">
-            从上往下按顺序匹配变量名（<b>包含即命中</b>：「出水温度」也命中「出水温度1」）。
+            从上往下按顺序匹配变量名，判定符和「异常提醒 → 添加规则」一样：<b>写几个字</b>=包含，
+            <b>=名字</b>=一字不差，<b>带 *</b>=命中任一片段，<b>*</b>=全部。输入框下面会实时显示命中了哪些。
             <b>数据监控、巡站截图、历史数据</b>三处都按这张表排，顺序定死就不会再来回跳。
             带「修正 / 原值 / 设定 / 系数 / 补偿 / 偏置」的工程参数不参与置顶；取消勾选＝这条不生效。
             改动<b>即时保存</b>，不用点上方的「保存设置」。
@@ -1325,30 +1339,84 @@
      入口：设备列表行右键 →「置顶该站 / 取消置顶该站」（桌面版 Electron 原生菜单），
      巡站、数据监控、历史数据三个列表共用同一份置顶（都走 renderDevices → sortDevs）。
 
-     存 localStorage `usrcloud_pins`，不落后端：这是纯显示偏好，换台电脑不该被同步，
-     也免得为一个排序偏好再起一套接口。记录同时留 no 和 name：
+     真身是后端程序目录里的 `置顶站点.json`（/api/pins 读写），localStorage 只做
+     启动瞬间的兜底：Electron 每次启动后端端口都变、页面 origin 跟着变，只靠
+     localStorage 会出现「保存后重开就没了」（2026-12-11 用户报的）。文件在本机，
+     换台电脑照样不同步。记录同时留 no 和 name：
        · no（设备编号）稳——平台给设备改名也还认得出；
        · name 兜底——个别接口不返回编号时仍能命中。
      置顶区内的先后仍按当前排序规则，取消置顶就自动回到它原来的位置。 */
   var PINS = [];
+  var PINS_DIRTY = false;                 // 用户已在本次会话改过 → 后端返回时不能拿旧值盖回去
+  function pinsNormalize(list) {
+    if (!list || Object.prototype.toString.call(list) !== '[object Array]') return [];
+    var out = [], seen = {};
+    list.forEach(function (x) {
+      if (!x || typeof x !== 'object') return;
+      var no = String(x.no == null ? '' : x.no).trim();
+      var nm = String(x.name == null ? '' : x.name).trim();
+      var acc = String(x.acc == null ? '' : x.acc).trim();
+      if (!no && !nm) return;
+      var key = no ? ('no:' + no) : ('name:' + nm);
+      if (seen[key]) out = out.filter(function (o) {
+        return (o.no ? ('no:' + o.no) : ('name:' + o.name)) !== key;
+      });
+      seen[key] = true;
+      out.push({ no: no, name: nm, acc: acc });
+    });
+    return out.slice(-60);
+  }
   try {
-    var _pn = JSON.parse(localStorage.getItem('usrcloud_pins') || '[]');
-    if (Object.prototype.toString.call(_pn) === '[object Array]') {
-      PINS = _pn.filter(function (x) { return x && (x.no || x.name); }).slice(0, 60);
-    }
+    PINS = pinsNormalize(JSON.parse(localStorage.getItem('usrcloud_pins') || '[]'));
   } catch (e) { }
   function savePins() {
+    PINS_DIRTY = true;
     try { localStorage.setItem('usrcloud_pins', JSON.stringify(PINS)); } catch (e) { }
+    // 真正跨重启靠后端文件：页面每次启动端口都变，localStorage 按 origin 隔离读不到旧的。
+    api('/api/pins', { method: 'POST', body: JSON.stringify({ pins: PINS }) })
+      .then(function (j) { if (j && j.ok) PINS_DIRTY = false; })
+      .catch(function () { });
+  }
+  function loadPins() {
+    api('/api/pins').then(function (j) {
+      if (!j || !j.ok || !j.pins) return;
+      var remote = pinsNormalize(j.pins);
+      if (PINS_DIRTY) { savePins(); return; }   // 用户抢在请求回来前改过，本地优先
+      if (!remote.length && PINS.length) { savePins(); return; }  // 旧 localStorage 数据迁移一次
+      var oldKey = JSON.stringify(PINS);
+      PINS = remote;                            // 后端有数据（哪怕为空）→ 以它为准
+      try { localStorage.setItem('usrcloud_pins', JSON.stringify(PINS)); } catch (e) { }
+      paintPins();
+      if (JSON.stringify(PINS) !== oldKey) refreshDevices(false);  // 真变了才重排，不多打平台请求
+    }).catch(function () { });                 // 后端没起来就继续用 localStorage 兜底
+  }
+  window.__pinsNormalize = pinsNormalize;
+  /* 一条置顶怎么认设备：
+     · 有编号仍按编号认（平台改名也不会丢）；
+     · 老条目 / 设备列表右键加的条目：站名一字不差才算，不能把「19号站点」
+       误当成「19号站点1」也置顶；
+     · 设置页 ✎ 编辑成带 = 或 * 的条目：按规则提醒那套判定符匹配。
+       改单条时不再逼用户删掉重建，也不用为了换一台设备清空编号。 */
+  function pinMatch(p, d) {
+    if (!p || !d) return false;
+    if (p.no && d.no && p.no === d.no) return true;
+    var nm = d.name || d.no || '', pat = p.name || '';
+    if (!pat) return false;
+    if (pat.charAt(0) === '=' || pat.indexOf('*') >= 0) return __ruleMatch(pat, nm);
+    return pat === nm;
   }
   function pinIdx(d) {
     if (!d) return -1;
-    for (var i = 0; i < PINS.length; i++) {
-      var p = PINS[i];
-      if (p.no && d.no && p.no === d.no) return i;
-      if (p.name && d.name && p.name === d.name) return i;
-    }
+    for (var i = 0; i < PINS.length; i++) if (pinMatch(PINS[i], d)) return i;
     return -1;
   }
+  // 测试用：不改全局 PINS，直接问「这一组置顶里这个名字排第几」
+  window.__pinIdxFor = function (pins, name) {
+    var old = PINS; PINS = pins || [];
+    var r = pinIdx({ name: name });
+    PINS = old;
+    return r;
+  };
   function isPinned(d) { return pinIdx(d) >= 0; }
   function togglePin(d) {
     if (!d) return false;
@@ -3195,6 +3263,79 @@
     cell.appendChild(d);
   };
 
+  /* ===== 设置页两处编辑框的实时命中提示（与规则提醒创建输入同一套） =====
+     判定符解析和命中都用上面的 __ruleParse / __ruleMatch，不另写一套 —
+     否则界面说「匹配到 2 个」，后端按另一套规则跑，用户更糊涂。 */
+  function edHitInfo(raw, names, unit, match) {
+    var pv = __ruleParse(raw), all = names || [], head = __ruleHintHead(pv, unit);
+    if (pv.mode === 'all') {
+      return { cls: 'ok', text: head + (all.length ? '（共 ' + all.length + ' 个' + unit + '）' : ''), title: '' };
+    }
+    if (!all.length) return { cls: 'ok', text: head, title: '' };   // 清单没到，别谎称匹配 0 个
+    var hits = all.filter(function (n) { return (match || __ruleMatch)(raw, n); });
+    if (hits.length) {
+      return { cls: 'ok',
+        text: head + ' · 匹配到 ' + hits.length + ' 个' + unit + '：'
+          + hits.slice(0, 3).map(esc).join('、') + (hits.length > 3 ? ' 等' : ''),
+        title: hits.join('\n') };
+    }
+    return { cls: 'bad',
+      text: '✕ ' + head + '，但没有这个名字。现有：'
+        + all.slice(0, 4).map(esc).join('、') + (all.length > 4 ? ' 等' : ''),
+      title: all.join('\n') };
+  }
+  window.__edHitInfo = edHitInfo;
+  window.__setWC = function (v) { WC = v; };    // 自动化测试注入候选清单
+
+  function edNames(kind) {
+    var seen = {}, out = [], src = [];
+    if (kind === 'pin') {
+      src = (WC && WC.devices) || PN_DEVS || CUR_DEVS || [];
+      src.forEach(function (d) { var n = d && (d.name || d.no); if (n && !seen[n]) { seen[n] = 1; out.push(n); } });
+    } else {
+      src = (WC && WC.points) || [];
+      src.forEach(function (p) { var n = String(p == null ? '' : p); if (n && !seen[n]) { seen[n] = 1; out.push(n); } });
+    }
+    return out;
+  }
+  // 只在用户真的点编辑框时才补目录：watchcatalog 首次可能顺带拉一次设备列表，
+  // 开机就调等于白送平台一次请求，限流敏感期尤其不该这么做。规则页拉到会覆盖 WC。
+  var VS_CAT_LOADING = false;
+  function ensureCatalog() {
+    if (WC || VS_CAT_LOADING) return;
+    VS_CAT_LOADING = true;
+    api('/api/watchcatalog').then(function (j) {
+      if (j && j.ok) WC = j;
+    }).catch(function () { }).then(function () {
+      VS_CAT_LOADING = false;
+      edRefreshHints();
+    });
+  }
+  function edHint(el, kind) {
+    if (!el) return null;
+    // 变量置顶按排序口径（vsMatch，忽略大小写）提示；站点置顶按 __ruleMatch 提示。
+    // 两处都必须和真正生效的那套判定同源，否则会出现「提示命中 N 个、保存后没反应」。
+    var isVar = kind === 'var';
+    var info = edHitInfo(el.value, edNames(kind), isVar ? '变量' : '站点', isVar ? vsMatch : null);
+    // 编辑行的提示条挂到 .vsedit（输入行的外层），不能塞进 .vseditline——
+    // 否则提示条会把 ✓/✕ 一起顶下去，看起来就是按钮压在输入框上。
+    var host = (el.id === 'vsEditQ' || el.id === 'pnEditQ') ? el.closest('.vsedit') : $('#vsNewHint');
+    if (host) {
+      var old = host.querySelector('.pthint');
+      if (old) old.remove();
+      var d = document.createElement('div');
+      d.className = 'pthint ' + info.cls;
+      d.innerHTML = info.text;
+      if (info.title) d.title = info.title;
+      host.appendChild(d);
+    }
+    return info;
+  }
+  function edRefreshHints() {
+    $$('input[data-edhint]').forEach(function (el) { edHint(el, el.getAttribute('data-edhint')); });
+  }
+  window.edHint = edHint;
+
   // 规则命中诊断：把「为什么这条规则没提醒」直接摊开给用户看。
   // 没有这段的话，用户只能看到没通知，却不知道是变量名写错、数值没到、还是被重复间隔限流挡了。
   function paintRuleDiag() {
@@ -3801,20 +3942,49 @@
   var VS_SKIP = ['修正', '原值', '设定', '系数', '补偿', '偏置'];
   var VS_SEG = 1000;   // 名次分段：0.. 完全等于关键词；1000.. 只是包含（与 varsort.py 一致）
   function vsRules() { return VARSORT || VS_DEF; }
+  /* 关键词判定符与「异常提醒 → 添加规则」输入框、后端 varsort.parse_key 同一套：
+     空/*=全部，= 一字不差，带 * 片段 OR，其余包含。返回 2=精确 1=命中 0=不命中。 */
+  function vsParse(k) {
+    var v = String(k == null ? '' : k).trim();
+    if (!v || v === '*') return { pat: '*', exact: false, mode: 'all' };
+    if (v.charAt(0) === '=') {
+      var nm = v.slice(1).trim();
+      return (nm && nm !== '*') ? { pat: nm, exact: true, mode: 'exact' }
+                                : { pat: '*', exact: false, mode: 'all' };
+    }
+    if (v.indexOf('*') >= 0) return { pat: v, exact: false, mode: 'frag' };
+    return { pat: v, exact: false, mode: 'contains' };
+  }
+  function vsMatch(k, name) {
+    var pv = vsParse(k), n = String(name == null ? '' : name).trim().toLowerCase(),
+        p = String(pv.pat).toLowerCase();
+    if (pv.mode === 'all') return 1;
+    if (!n) return 0;
+    if (pv.mode === 'exact') return n === p ? 2 : 0;
+    if (pv.mode === 'frag') {
+      // 段要 trim 后判空：'* *' 这种全空片段按「全部」处理（与 varsort / 后端同口径）
+      var segs = p.split('*').filter(function (s) { return !!s.trim(); });
+      if (!segs.length) return 1;
+      for (var j = 0; j < segs.length; j++) if (n.indexOf(segs[j]) >= 0) return 1;
+      return 0;
+    }
+    if (!p) return 1;
+    return n === p ? 2 : (n.indexOf(p) >= 0 ? 1 : 0);
+  }
   function vsRank(n) {
     n = String(n == null ? '' : n);
     if (!n) return 1e6;
     for (var s = 0; s < VS_SKIP.length; s++) if (n.indexOf(VS_SKIP[s]) >= 0) return 1e6;
-    var low = n.toLowerCase(), rs = vsRules(), part = -1;
+    var rs = vsRules(), part = -1;
     for (var i = 0; i < rs.length; i++) {
       if (rs[i].on === false) continue;
-      var k = String(rs[i].key || '').trim().toLowerCase();
-      if (!k) continue;
-      if (low === k) return i;               // 完全等于：最前一段，直接锁定
-      if (part < 0 && low.indexOf(k) >= 0) part = i;
+      var m = vsMatch(rs[i].key, n);
+      if (m === 2) return i;                   // 精确命中：最前一段，直接锁定
+      if (m === 1 && part < 0) part = i;
     }
-    return part < 0 ? 1e6 : VS_SEG + part;   // 只是包含：排在所有精确命中之后
+    return part < 0 ? 1e6 : VS_SEG + part;     // 规则命中：排在所有精确命中之后
   }
+  window.__vsMatch = vsMatch;                  // 与后端逐条比对用
   // 稳定排序：同名次保持传入顺序（ES2019 起 Array.sort 稳定），没配的变量不会互相换位
   function varSort(arr, nameOf) {
     var get = nameOf || function (x) { return x; };
@@ -4321,21 +4491,38 @@
   // 后端 变量排序.json 是唯一权威；这里只是它的编辑器。
   // 保存成功后立刻按新顺序重绘当前打开的画面，用户点完就能看到效果。
   var VS_RULES = null;                 // 编辑中的副本（null = 还没从后端拿到）
+  var VS_EDIT = -1;                    // 正在编辑的行号，-1 = 没在编辑
   function paintVarSort() {
     var box = $('#vsList');
     if (!box) return;
     var rs = VS_RULES || vsRules();
-    if (!rs.length) {
+    if (!rs.length && VS_EDIT < 0) {
       box.innerHTML = '<div class="vsempty">列表是空的——所有变量按平台原顺序显示。点「恢复默认」加回四条常用水温。</div>';
       return;
     }
     box.innerHTML = rs.map(function (r, i) {
       var on = r.on !== false;
+      if (i === VS_EDIT) {
+        return '<div class="vsrow' + (on ? ' on' : '') + ' editing">'
+          + '<span class="vsno">' + (i + 1) + '</span>'
+          + '<div class="vsedit"><div class="vseditline">'
+          + '<input type="text" id="vsEditQ" data-edhint="var" maxlength="40"'
+          + ' value="' + esc(r.key) + '"'
+          + ' title="写几个字=包含；=名字=一字不差；带 *=片段命中；*=全部"'
+          + ' oninput="edHint(this,\'var\')"'
+          + ' onkeydown="if(event.key===\'Enter\'){event.preventDefault();vsEditSave(' + i + ');}'
+          + 'else if(event.key===\'Escape\'){event.preventDefault();vsEditCancel();}">'
+          + '<button type="button" class="vsb top" onclick="vsEditSave(' + i + ')" title="保存这一条">✓</button>'
+          + '<button type="button" class="vsb del" onclick="vsEditCancel()" title="取消编辑">✕</button>'
+          + '</div></div>'
+          + '</div>';
+      }
       return '<div class="vsrow' + (on ? ' on' : '') + '">'
         + '<input type="checkbox" ' + (on ? 'checked' : '') + ' onchange="vsToggle(' + i + ',this.checked)"'
         + ' title="取消勾选＝这条不生效（保留在列表里，方便随时开回来）" style="flex:none">'
         + '<span class="vsno">' + (i + 1) + '</span>'
         + '<span class="vsk" title="' + esc(r.key) + '">' + esc(r.key) + '</span>'
+        + '<button type="button" class="vsb edit" onclick="vsEdit(' + i + ')" title="编辑这一条关键词（不用删掉重建）">✎</button>'
         + '<button type="button" class="vsb top" onclick="vsTop(' + i + ')"'
         + ' title="置顶：直接排到第 1 条"' + (i === 0 ? ' disabled' : '') + '>置顶</button>'
         + '<button type="button" class="vsb" onclick="vsMove(' + i + ',-1)" title="上移"'
@@ -4345,7 +4532,37 @@
         + '<button type="button" class="vsb del" onclick="vsDel(' + i + ')" title="删除这条">✕</button>'
         + '</div>';
     }).join('');
+    if (VS_EDIT >= 0) {
+      var q = $('#vsEditQ');
+      if (q) edHint(q, 'var');
+    }
   }
+  window.__paintVarSort = paintVarSort;        // 自动化测试从外部重画这一块
+  window.__setVSRules = function (v) { VS_RULES = v; };
+  window.__vsRules = function () { return VS_RULES; };
+  window.vsEdit = function (i) {
+    var rs = VS_RULES || vsRules();
+    if (!rs[i]) return;
+    ensureCatalog();
+    VS_EDIT = i;
+    paintVarSort();
+    var q = $('#vsEditQ');
+    if (q) { q.focus(); q.select(); }
+  };
+  window.vsEditCancel = function () { VS_EDIT = -1; paintVarSort(); };
+  window.vsEditSave = function (i) {
+    var rs = (VS_RULES || vsRules()).slice(), q = $('#vsEditQ');
+    if (!rs[i] || !q) { VS_EDIT = -1; paintVarSort(); return; }
+    var k = String(q.value || '').trim();
+    if (!k || k === '=' || k === '=*') { toast('关键词不能为空；想匹配全部请写 *'); q.focus(); return; }
+    var dup = rs.some(function (x, j) {
+      return j !== i && String(x.key).toLowerCase() === k.toLowerCase();
+    });
+    if (dup) { toast('「' + k + '」已经在列表里了'); return; }
+    VS_EDIT = -1;
+    rs[i] = { key: k, on: rs[i].on !== false };
+    vsSave(rs);
+  };
   function vsSave(next) {
     if (!next || !next.length) {
       showConfirm('清空变量排序', '保存后列表会变成空的，请核对。',
@@ -4424,20 +4641,37 @@
   // ---------- 设置页：置顶站点（清单 + 选站弹窗） ----------
   // 和右键是同一份 PINS：这里改完，设备列表（三个视图）立刻重排；
   // 右键改完，这里也立刻跟着变（pinChanged 两边都调）。
+  var PN_EDIT = -1;                    // 正在编辑的置顶站点行号
   function paintPins() {
     var box = $('#pnPinned');
     if (!box) return;
-    if (!PINS.length) {
+    if (!PINS.length && PN_EDIT < 0) {
       box.innerHTML = '<div class="vsempty">还没有置顶站点。点下面「添加站点…」，'
         + '或在设备列表里右键 →「置顶该站」。</div>';
       return;
     }
     box.innerHTML = PINS.map(function (p, i) {
       var nm = p.name || p.no || '(未知设备)';
+      if (i === PN_EDIT) {
+        return '<div class="pnrow editing">'
+          + '<span class="pnno">' + (i + 1) + '</span>'
+          + '<div class="vsedit"><div class="vseditline">'
+          + '<input type="text" id="pnEditQ" data-edhint="pin" maxlength="60"'
+          + ' value="' + esc(nm) + '"'
+          + ' title="写几个字=包含；=名字=一字不差；带 *=片段命中；*=全部"'
+          + ' oninput="edHint(this,\'pin\')"'
+          + ' onkeydown="if(event.key===\'Enter\'){event.preventDefault();pnEditSave(' + i + ');}'
+          + 'else if(event.key===\'Escape\'){event.preventDefault();pnEditCancel();}">'
+          + '<button type="button" class="vsb top" onclick="pnEditSave(' + i + ')" title="保存这一条">✓</button>'
+          + '<button type="button" class="vsb del" onclick="pnEditCancel()" title="取消编辑">✕</button>'
+          + '</div></div>'
+          + '</div>';
+      }
       return '<div class="pnrow">'
         + '<span class="pnno">' + (i + 1) + '</span>'
         + '<span class="pnnm" title="' + esc(nm) + '">' + esc(nm) + '</span>'
         + (p.acc ? '<span class="pnac" title="' + esc(p.acc) + '">' + esc(p.acc) + '</span>' : '')
+        + '<button type="button" class="vsb edit" onclick="pnEdit(' + i + ')" title="编辑这一条（不用取消再重加）">✎</button>'
         + '<button type="button" class="vsb" onclick="pnMove(' + i + ',-1)" title="上移"'
         + (i === 0 ? ' disabled' : '') + '>↑</button>'
         + '<button type="button" class="vsb" onclick="pnMove(' + i + ',1)" title="下移"'
@@ -4446,7 +4680,61 @@
         + ' title="取消置顶（回到原来的位置）">✕</button>'
         + '</div>';
     }).join('');
+    if (PN_EDIT >= 0) {
+      var q = $('#pnEditQ');
+      if (q) edHint(q, 'pin');
+    }
   }
+  /* 编辑一条置顶：写得正好是一台设备（一字不差或 = 精确）→ 保留它的编号和账号；
+     写成带 * 的片段 / 命中多台 → 存成规则条目，编号清空，由 pinMatch 按判定符认。
+     不这么做的话，改完站名老编号还钉着原设备，等于新旧两台都被置顶。 */
+  function pinResolve(raw) {
+    var all = (WC && WC.devices) || PN_DEVS || [];
+    var pv = __ruleParse(raw);
+    var hits = pv.mode === 'all' ? [] : all.filter(function (d) {
+      return __ruleMatch(raw, d.name || d.no || '');
+    });
+    // 先按「名字一字不差」找：写了「19号站点」时别因为「19号站点1」也含这几个字，
+    // 就当成模糊片段把两台都置顶。只有找不到全名相等的，才看 = 精确命中的唯一一台。
+    var same = all.filter(function (d) { return String(d.name || '') === raw; });
+    var one = same.length === 1 ? same[0]
+      : (pv.mode === 'exact' && hits.length === 1 ? hits[0] : null);
+    if (one) return { no: one.no || '', name: one.name || raw, acc: one.acc || '' };
+    // 片段（带 *）原样存；只写字、没写 * 的按「包含」语义补一个 *——
+    // pinMatch 的普通文本分支要求一字不差，不补的话条目会显示出来却一台都不置顶。
+    return { no: '', name: pv.mode === 'contains' ? (raw + '*') : raw, acc: '' };
+  }
+  window.__paintPins = paintPins;              // 自动化测试从外部重画这一块
+  window.__setPins = function (v) { PINS = v; };
+  window.__pins = function () { return PINS; };
+  window.pnEdit = function (i) {
+    if (!PINS[i]) return;
+    ensureCatalog();
+    PN_EDIT = i;
+    paintPins();
+    var q = $('#pnEditQ');
+    if (q) { q.focus(); q.select(); }
+  };
+  window.pnEditCancel = function () { PN_EDIT = -1; paintPins(); };
+  window.pnEditSave = function (i) {
+    var q = $('#pnEditQ');
+    if (!PINS[i] || !q) { PN_EDIT = -1; paintPins(); return; }
+    var raw = String(q.value || '').trim();
+    // 「全部」不能当一条置顶：** / * * 这种没有有效片段的写法，__ruleMatch 会命中所有设备，
+    // 一条就把整个列表顶到最前面，等于置顶失效。这里和变量置顶的校验口径分开：
+    // 变量排序里「全部」只是让所有变量归第二段，无害；站点置顶写「全部」是灾难。
+    var pv = __ruleParse(raw);
+    var noSeg = pv.mode === 'frag' && !raw.split('*').some(function (x) { return x.trim(); });
+    if (!raw || pv.mode === 'all' || noSeg) {
+      toast('站点不能写「全部」；请写具体站名或带 * 的片段'); q.focus(); return;
+    }
+    var next = PINS.slice();
+    next[i] = pinResolve(raw);
+    PN_EDIT = -1;
+    PINS = next;
+    savePins();
+    pinChanged('已修改置顶站点为「' + raw + '」');
+  };
   function pinChanged(msg) {
     refreshDevices(false);        // 三个列表按新顺序重画（非三视图时它自己会 return）
     paintPins();
@@ -4549,13 +4837,13 @@
   var _pinModalEl = $('#pinModal');
   if (_pinModalEl) _pinModalEl.onclick = function (e) { if (e.target === this) window.closePinModal(); };
 
-  // 设置项：服务端持久化（运行参数.json）+ 本地缓存兑底；改动后需点「保存设置」
+  // 设置项：服务端持久化（运行参数.json）+ 本地缓存兜底；改动后需点「保存设置」
   // 异常提醒方式已移到「异常提醒」页（即改即存），设置页不再重复展示
   (function initSettings() {
     function apply(w) {
       if (w) $('#setWorkers').value = w;
     }
-    // 先用本地缓存兑底（file:// 预览等无后端场景）
+    // 先用本地缓存兜底（file:// 预览等无后端场景）
     try {
       var _w = localStorage.getItem('usrcloud_workers');
       if (_w) $('#setWorkers').value = _w;
@@ -4565,7 +4853,8 @@
       if (j && j.ok) apply(j.workers);
     }).catch(function () {});
     loadVarSort();      // 变量置顶规则：进页面就拉，数据监控/历史页不必等设置页打开
-    paintPins();        // 置顶站点清单（本地 localStorage，直接画）
+    paintPins();        // 先用本地兜底，马上把清单画出来（后端回来再覆盖）
+    loadPins();         // 置顶站点也落后端文件：后端随机端口会让 localStorage 跨重启失效
     // 关闭按钮行为：与后端 关闭方式.json 同一份数据，改完即存，不并入「保存设置」
     api('/api/closemode').then(function (j) {
       if (j && j.ok) paintCloseChips(j.mode);
