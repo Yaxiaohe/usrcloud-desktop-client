@@ -666,12 +666,13 @@
         <div class="acts">
           <input id="devQW" placeholder="搜索站点…" oninput="onDevQ('devListW')"
             style="height:32px;width:150px;border:1px solid #E1E4E9;border-radius:8px;padding:0 10px;font-size:12px;color:#3A4048">
-          <select id="wIvSel" onchange="watchInterval(this.value)" style="height:32px;border:1px solid #E1E4E9;border-radius:8px;padding:0 6px;font-size:12px;color:#3A4048">
+          <select id="wIvSel" onchange="watchInterval(this)" title="巡检周期：两轮巡检之间隔多久" style="height:32px;border:1px solid #E1E4E9;border-radius:8px;padding:0 6px;font-size:12px;color:#3A4048">
             <option value="300">5 分钟/轮</option>
             <option value="600">10 分钟/轮</option>
             <option value="900" selected>15 分钟/轮</option>
             <option value="1800">30 分钟/轮</option>
             <option value="3600">1 小时/轮</option>
+            <option value="custom">自定义…</option>
           </select>
           <button class="btn" id="wToggleBtn" onclick="watchToggleBtn()">暂停监控</button>
           <button class="btn pri" id="btnScan" onclick="watchScan()">立即巡检</button>
@@ -993,6 +994,29 @@
       <div class="mfoot">
         <button class="btn" onclick="cfmCancel()">取消</button>
         <button class="btn pri" id="cfmOk" onclick="cfmOk()">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 自定义巡检周期弹窗：下拉框选「自定义…」时打开（不用原生 prompt —— 与 confirm 同理由） -->
+  <div class="mwrap" id="ivModal">
+    <div class="mbox" style="width:360px">
+      <div class="mhead"><span>自定义巡检周期</span><button class="x" onclick="ivCancel()" title="关闭">✕</button></div>
+      <div class="mhint" style="color:#5A6270">每轮巡检之间隔多久。填 5 ~ 1440 的整数分钟（5 分钟 ~ 24 小时）。</div>
+      <div class="mlist" style="font-size:12.5px">
+        <div style="display:flex;align-items:center;gap:8px;padding:2px 0 4px">
+          <span>每</span>
+          <input id="ivMin" type="number" min="5" max="1440" step="1" inputmode="numeric"
+            oninput="ivHint()" onkeydown="ivKey(event)"
+            style="width:96px;height:32px;border:1px solid #E1E4E9;border-radius:8px;padding:0 10px;font-size:13px;color:#3A4048;text-align:right">
+          <span>分钟一轮</span>
+        </div>
+        <div id="ivTip" style="color:#1F4BB8;min-height:18px"></div>
+        <div id="ivErr" style="color:#D9383D;min-height:18px"></div>
+      </div>
+      <div class="mfoot">
+        <button class="btn" onclick="ivCancel()">取消</button>
+        <button class="btn pri" id="ivOkBtn" onclick="ivOk()">确定</button>
       </div>
     </div>
   </div>
@@ -1861,6 +1885,60 @@
     // 否则「切回来直接 Shift 点最后一行」连不成段（用户 2026-11-18 报的）。
     if (listId === 'devList') setActiveRow(box.querySelector('.drow.on'));
   }
+  /* 手动取数只影响一台设备：就地改那一行的状态 / 数据时间，不整个重拉列表。
+     为什么不 refreshDevices(true)：/api/devices 是「每个账号一次平台设备列表请求」，
+     全账号视图下就是 5 次，只为刷新一行不值当，也容易撞平台限流；而普通的
+     refreshDevices() 有 60 秒缓存，刚取完这一行根本不会动 —— 2026-12-14 用户报的
+     就是这个：右边卡已经「数据 刚刚」，左边那行还是「未巡 · 无数据时间」。 */
+  function patchDevRow(acc, no, status, newest) {
+    function findRow(listId) {
+      var rows = $$('#' + listId + ' .drow');
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (r.dataset && r.dataset.no === no && (r.dataset.acc || '') === acc) return r;
+      }
+      return null;
+    }
+    function repaint(row) {
+      var st = shownStatus({ status: status, newest: newest });
+      var sEl = row.querySelector('.st');
+      if (sEl) sEl.innerHTML = '<i class="dot" style="background:' + statusColor(st) + '"></i>' + esc(st);
+      var aEl = row.querySelector('.age');
+      if (aEl) {
+        aEl.setAttribute('data-nt', newest || '');
+        aEl.setAttribute('title', newest || '无数据时间');
+        aEl.textContent = ageText({ newest: newest });
+      }
+      // 上一轮「没问到平台」的原因要撤掉：这次取到了，不能再挂着旧提示
+      var dn = row.querySelector('.dnote');
+      if (dn && dn.parentNode) dn.parentNode.removeChild(dn);
+      row.classList.remove('hasnote');
+    }
+    function recount(listId, footId) {
+      var arr = (listId === 'devListW') ? WDEVS : CUR_DEVS;
+      var fEl = $('#' + (footId || 'devFoot'));
+      if (!fEl || !arr) return;
+      var on = arr.filter(function (x) { return x.status === '在线'; }).length;
+      var stc = arr.filter(function (x) { return x.status === '数据陈旧'; }).length;
+      var unk = arr.filter(function (x) { return !x.status || x.status === '未取到'; }).length;
+      var off = arr.length - on - stc - unk;
+      fEl.textContent = '共 ' + arr.length + ' 台 · 在线 ' + on + ' / 陈旧 ' + stc + ' / 离线 ' + off
+        + (unk ? ' / 未巡 ' + unk : '');
+    }
+    // 缓存里的对象也要改：切页或 60 秒内重画时用的是同一批对象，不改就会退回旧状态
+    [CUR_DEVS, WDEVS].forEach(function (arr) {
+      (arr || []).forEach(function (d) {
+        if (d && d.no === no && (d._acc || '') === acc) {
+          d.status = status; d.newest = newest; d.live = true; d.note = '';
+        }
+      });
+    });
+    var rw = findRow('devListW');
+    if (rw) { repaint(rw); recount('devListW', 'devFootW'); }   // 监控页
+    var rp = findRow('devList');
+    if (rp) { repaint(rp); recount('devList', 'devFoot'); }     // 巡站页可能同时开着
+    updateBarSub(CUR_DEVS);
+  }
   function updateBarSub(devs) {
     if (SEL === '__ALL__') {
       var n = 0;
@@ -2070,12 +2148,34 @@
       var agt = '数据 ' + ageText(j);
       if (ag.textContent !== agt) ag.textContent = agt;
     }
+    // 「立即获取」也在这里归一：自动刷新只改数值时，别把上一次的 disabled / 「获取中…」
+    // 留在原地（否则手动取过一次，这个按钮就再点不动了）。
+    var fb = $('#pvBodyW .lvb');
+    if (fb) {
+      var fOn = !!FETCHING && !!PV_LIVE && FETCHING === (PV_LIVE.acc + '|' + PV_LIVE.no);
+      if (fb.disabled !== !!fOn) fb.disabled = !!fOn;
+      var fLb = fOn ? '获取中…' : '立即获取';
+      if (fb.textContent !== fLb) fb.textContent = fLb;
+    }
     var meta = $('#pvBodyW .phmeta');
     if (meta) {
       var mh = liveMetaHtml(j);
       if (meta.innerHTML !== mh) meta.innerHTML = mh;
     }
     return true;
+  }
+  /* 实时卡右上「立即获取」的按钮。
+     只在请求还没回来的那一刻临时禁用（显示「获取中…」），回来立刻恢复可点。
+     2026-12-14 用户报「这个按钮没法点击」：以前手动取过一次就把按钮写成 disabled +
+     「已获取」常驻；而 8 秒一次的自动刷新走的是 patchLive（只改数值、不重建 DOM），
+     没人把这个按钮改回来，于是它一直灰着，想再拉一次都点不动。 */
+  var FETCHING = '';        // 正在手动获取的设备键（acc|no），也为防连点
+  function fetchBtnHtml() {
+    var on = !!FETCHING && !!PV_LIVE && FETCHING === (PV_LIVE.acc + '|' + PV_LIVE.no);
+    return '<button class="btn lvb" style="margin-left:auto;height:24px;padding:0 10px;font-size:11px"'
+      + (on ? ' disabled' : ' onclick="fetchOne()"')
+      + ' title="向平台重新拉一次这台设备的当前数据">'
+      + (on ? '获取中…' : '立即获取') + '</button>';
   }
   function paintLive(j) {
     var body = $('#pvBodyW');
@@ -2133,9 +2233,7 @@
       + '<span class="lvage" data-nt="' + esc(j.newest || '') + '" title="'
       + esc(j.newest || '无数据时间') + '" style="font-size:11px;color:#B0B5BD">数据 '
       + esc(ageText(j)) + '</span>'
-      + '<button class="btn" style="margin-left:auto;height:24px;padding:0 10px;font-size:11px"'
-      + (j.manual ? ' disabled' : '') + ' onclick="fetchOne()">'
-      + (j.manual ? '已获取' : '立即获取') + '</button></div>'
+      + fetchBtnHtml() + '</div>'
       + '<div class="phname">' + esc(PV_LIVE.name)
       + '<button class="cpnm" title="复制站点名称">' + ICON_CP + '</button></div>'
       + '<div class="phmeta">' + liveMetaHtml(j) + '</div>'
@@ -2326,13 +2424,24 @@
     var acc = PV_LIVE.acc, no = PV_LIVE.no, name = PV_LIVE.name;
     var body = $('#pvBodyW');
     if (!body) return;
-    setPvBodyHtml('<div class="ph"><div class="phname">' + esc(name) + '</div>'
-      + '<div class="phmeta">正在向平台获取最新数据，请稍候…</div></div>');
-    api('/api/watchfetch', { method: 'POST', body: JSON.stringify({ account: acc, no: no }) })
+    var key = acc + '|' + no;
+    if (FETCHING === key) return;         // 上一次还没回来：不重复发（防连点）
+    FETCHING = key;
+    var btn = body.querySelector('.lvb');
+    if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+    // 给个上限：平台/限速器万一一直不回，按钮不能永远卡在「获取中…」（以前整块卡换成
+    // 「正在获取…」也回不来，只是没人报）。超时按失败处理，按钮恢复可点、能再试。
+    api('/api/watchfetch', { method: 'POST', timeout: 120000,
+                             body: JSON.stringify({ account: acc, no: no }) })
       .then(function (j) {
+        if (FETCHING === key) FETCHING = '';
         if (!PV_LIVE || PV_LIVE.no !== no || PV_LIVE.acc !== acc) return;
         if (!j || !j.ok) {
-          setPvBodyHtml(liveEmpty(name, (j && j.msg) || '获取失败。'));
+          // 取数失败不要清空整张卡（网络抖一下就把已经看到的数值抹掉，还得重新等一轮）；
+          // 按钮恢复可点，原因用提示条说。
+          var b2 = document.querySelector('#pvBodyW .lvb');
+          if (b2) { b2.disabled = false; b2.textContent = '立即获取'; }
+          toast('获取失败：' + String((j && j.msg) || '后端未响应').slice(0, 90));
           return;
         }
         var d = j.dev || {};
@@ -2341,11 +2450,20 @@
           return { name: k, v: x.v, rw: x.rw || 0, id: x.id, ident: x.ident || '' };
         });
         paintLive({ status: d.status, age: fmtAgeMin(d.age_min), newest: d.newest,
-                    vals: vals, n_points: d.n_points, anoms: d.anoms || [], manual: true });
+                    vals: vals, n_points: d.n_points, anoms: d.anoms || [] });
         refreshDevices();       // 列表状态同步更新
+        patchDevRow(acc, no, d.status, d.newest);   // 但这一台要立刻改，不等列表缓存过期
+        // 平台不一定有新值（设备停更时它照旧回十几小时前那一条）。把「拿到的是哪一刻的数据」
+        // 说出来，否则数值没变，看着像按钮没反应。
+        toast('已获取 · 数据 ' + ageText({ newest: d.newest, age: fmtAgeMin(d.age_min) }));
       })
       .catch(function () {
-        if (PV_LIVE && PV_LIVE.no === no) setPvBodyHtml(liveEmpty(name, '获取失败，请重试。'));
+        if (FETCHING === key) FETCHING = '';
+        if (PV_LIVE && PV_LIVE.no === no) {
+          var b3 = document.querySelector('#pvBodyW .lvb');
+          if (b3) { b3.disabled = false; b3.textContent = '立即获取'; }
+          toast('获取失败，请重试。');
+        }
       });
   }
   function refreshLive() {
@@ -3551,7 +3669,7 @@
     }
     var nn = $('#wAnomN'); if (nn) nn.textContent = nAnom;
     var tb = $('#wToggleBtn'); if (tb) tb.textContent = j.enabled ? '暂停监控' : '开启监控';
-    var sel = $('#wIvSel'); if (sel && document.activeElement !== sel) sel.value = String(j.interval);
+    var sel = $('#wIvSel'); if (sel && document.activeElement !== sel) ivSyncSelect(j.interval);
   }
   function watchToggleBtn() { watchToggle(!(WATCH_ST && WATCH_ST.enabled)); }
   var W_TAB = 'live';
@@ -3598,9 +3716,131 @@
     api('/api/watchtoggle', { method: 'POST', body: JSON.stringify({ enabled: on }) })
       .then(function () { setTimeout(wPoll, 400); });
   }
-  function watchInterval(v) {
+  /* ---------- 巡检周期：预设 + 自定义（v1.5.24） ----------
+     下拉框里预设 5/10/15/30/60 分钟，最后一项「自定义…」打开页面内弹窗填分钟数。
+     当前周期不是预设值时，在「自定义…」前面插一个带 data-custom="1" 的选项显示它，
+     否则 select.value 会被置成空串、下拉框看着像没选中任何值。 */
+  function ivLabel(sec) {
+    sec = parseInt(sec, 10) || 0;
+    if (sec >= 3600 && sec % 3600 === 0) return (sec / 3600) + ' 小时/轮';
+    return Math.round(sec / 60) + ' 分钟/轮';
+  }
+  function ivDurText(min) {
+    if (min < 60) return min + ' 分钟';
+    var h = Math.floor(min / 60), m = min % 60;
+    return h + ' 小时' + (m ? ' ' + m + ' 分钟' : '');
+  }
+  // 纯校验：只认 5~1440 的整数分钟（后端 set_interval 也夹在 300~86400 秒，两边同口径）
+  function ivCheck(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (s === '') return { ok: false, msg: '请填分钟数（5 ~ 1440 的整数）' };
+    if (!/^\d+$/.test(s)) return { ok: false, msg: '只填整数分钟，不要带单位、小数点或负号' };
+    var n = parseInt(s, 10);
+    if (n < 5) return { ok: false, msg: '最少 5 分钟（再短容易被平台限流）' };
+    if (n > 1440) return { ok: false, msg: '最多 1440 分钟（24 小时）' };
+    return { ok: true, min: n };
+  }
+  function ivSyncSelect(sec) {
+    var sel = $('#wIvSel'); if (!sel) return;
+    sec = parseInt(sec, 10) || 900;
+    var opt = sel.querySelector('option[data-custom="1"]');
+    var preset = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      var o = sel.options[i];
+      if (o.getAttribute('data-custom') === '1') continue;
+      if (o.value !== 'custom' && parseInt(o.value, 10) === sec) { preset = true; break; }
+    }
+    if (preset) {
+      if (opt) opt.parentNode.removeChild(opt);       // 回到预设：动态项不留着
+    } else {
+      if (!opt) {
+        opt = document.createElement('option');
+        opt.setAttribute('data-custom', '1');
+        var cust = sel.querySelector('option[value="custom"]');
+        sel.insertBefore(opt, cust);
+      }
+      opt.value = String(sec);
+      opt.textContent = ivLabel(sec) + '（自定义）';
+    }
+    sel.value = String(sec);
+  }
+  function ivHint() {
+    var inp = $('#ivMin'); if (!inp) return;
+    var r = ivCheck(inp.value);
+    var tip = $('#ivTip'), err = $('#ivErr');
+    if (tip) tip.textContent = r.ok ? ('= ' + ivDurText(r.min) + ' 一轮') : '';
+    if (err) err.textContent = r.ok ? '' : r.msg;      // 边输边提示，不等点确定才说
+  }
+  function ivOpen() {
+    var cur = Math.round(((WATCH && WATCH.interval) || 900) / 60);
+    var inp = $('#ivMin');
+    if (inp) inp.value = String(cur);
+    ivHint();
+    var m = $('#ivModal'); if (m) m.classList.add('show');
+    if (inp) { try { inp.focus(); inp.select(); } catch (x) {} }
+  }
+  function ivCancel() { var m = $('#ivModal'); if (m) m.classList.remove('show'); }
+  function ivKey(e) {
+    if (!e) return;
+    if (e.key === 'Enter') { e.preventDefault(); ivOk(); }
+    else if (e.key === 'Escape') { e.preventDefault(); ivCancel(); }
+  }
+  var IV_LOCK = false;           // 防连点：上一次改周期的请求还没回来
+  function ivOk() {
+    if (IV_LOCK) return;
+    var inp = $('#ivMin'); if (!inp) return;
+    var r = ivCheck(inp.value);
+    if (!r.ok) { ivHint(); try { inp.focus(); } catch (x) {} return; }   // 不合格：弹窗留着，就地报错
+    var sec = r.min * 60;
+    var cur = (WATCH && WATCH.interval) || 0;
+    ivCancel();
+    if (sec === cur) return;                           // 没变，不发请求
+    IV_LOCK = true;
+    api('/api/watchinterval', { method: 'POST', body: JSON.stringify({ interval: sec }) })
+      .then(function (j) {
+        IV_LOCK = false;
+        if (j && j.ok === false) { toast((j.msg || '改周期失败').slice(0, 90)); ivSyncSelect(cur); return; }
+        var got = (j && j.interval) ? parseInt(j.interval, 10) : sec;
+        if (WATCH) WATCH.interval = got;
+        ivSyncSelect(got);                             // 立刻显示新周期，不等下一拍轮询
+        toast('巡检周期已改为每 ' + ivDurText(Math.round(got / 60)) + ' 一轮');
+        setTimeout(wPoll, 400);
+      })
+      .catch(function () {
+        IV_LOCK = false;
+        toast('巡检周期没改成，请重试');
+        ivSyncSelect(cur);
+      });
+  }
+  window.ivOpen = ivOpen; window.ivCancel = ivCancel; window.ivOk = ivOk;
+  window.ivHint = ivHint; window.ivKey = ivKey; window.ivCheck = ivCheck;
+  window.ivSyncSelect = ivSyncSelect; window.ivLabel = ivLabel; window.ivDurText = ivDurText;
+  window.watchInterval = watchInterval;
+  function watchInterval(sel) {
+    if (!sel) return;
+    var v = sel.value;
+    if (v === 'custom') {
+      ivSyncSelect(WATCH ? WATCH.interval : 900);      // 先把下拉框退回当前生效值，别停在「自定义…」上
+      ivOpen();
+      return;
+    }
+    var prev = (WATCH && WATCH.interval) || 900;
     api('/api/watchinterval', { method: 'POST', body: JSON.stringify({ interval: parseInt(v, 10) }) })
-      .then(function () { setTimeout(wPoll, 400); });
+      .then(function (j) {
+        if (!j || j.ok === false) {                     // 没改成功：下拉框退回原值，别让人以为已经变了
+          toast(((j && j.msg) || '改周期失败').slice(0, 90));
+          ivSyncSelect(prev);
+          return;
+        }
+        var got = (j.interval) ? parseInt(j.interval, 10) : parseInt(v, 10);
+        if (WATCH) WATCH.interval = got;
+        ivSyncSelect(got);
+        setTimeout(wPoll, 400);
+      })
+      .catch(function () {
+        toast('巡检周期没改成，请重试');
+        ivSyncSelect(prev);
+      });
   }
   function ruleAdd() {
     if (!RULES) RULES = { version: 1, stale_minutes: 30, flag_blank: true, notify_builtin: false, rules: [] };
@@ -5742,6 +5982,9 @@
   setTimeout(wLoop, 1500);
   window.__wLoop = wLoop;          // 回归测试手动推一拍，不必等 8 秒
   window.__wPoll = wPoll;
+  window.__renderLiveCard = renderLiveCard;   // 回归测试：实时卡（含「立即获取」按钮）
+  window.__fetchOne = fetchOne;
+  window.__paintLive = paintLive;
   // 账号配置指纹巡检：别处（系统编辑器/另一个窗口）改了 accounts.csv 也能发现
   setInterval(checkAccCfg, 30000);
   // 运行日志常驻轮询：打开软件就拉，不等「开始截图」

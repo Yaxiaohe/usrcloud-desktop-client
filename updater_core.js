@@ -63,6 +63,7 @@ var PRIVATE_FILES = [
   '监控规则.json',
   '变量排序.json',
   '置顶站点.json',
+  '监控启停.json',
   '窗口位置.json',
   '关闭方式.json',
   '渲染模式.json',

@@ -222,6 +222,13 @@ def _load_settings():
         nm = str(d.get('notify_mode') or '')
         if nm in ('off', 'flash', 'toast', 'both'):
             ST['notify_mode'] = nm
+        # 巡检周期（含自定义，单位秒）：以前只在内存里，重开软件就退回 15 分钟。
+        # set_interval 自己夹 300~86400、坏值保持原样，这里不用再校验一遍。
+        iv = d.get('interval')
+        if iv is not None:
+            ww = globals().get('WATCHER')
+            if ww is not None:
+                ww.set_interval(iv)
     except Exception:
         pass
     _sync_concurrency()
@@ -253,10 +260,18 @@ def set_close_mode(mode):
 
 
 def _save_settings():
+    d = {'workers': ST['workers'],
+         'notify_mode': ST.get('notify_mode', 'both')}
+    ww = globals().get('WATCHER')
+    if ww is not None:
+        try:
+            iv = int(ww.state.get('interval') or 0)
+            if iv:
+                d['interval'] = iv        # 巡检周期（秒），含自定义
+        except Exception:
+            pass
     try:
-        json.dump({'workers': ST['workers'],
-                   'notify_mode': ST.get('notify_mode', 'both')},
-                  open(SETTINGS_FILE, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+        json.dump(d, open(SETTINGS_FILE, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
     except Exception as e:
         print('[警告] 设置保存失败: {}'.format(e))
 
@@ -1142,13 +1157,16 @@ class Handler(BaseHTTPRequestHandler):
             if name == 'watchtoggle':
                 if WATCHER is None:
                     return self._err('监控引擎未启用')
+                # 缺 enabled 字段时按「保持开启」处理，和 watch_engine.enabled_from_state
+                # 同一原则：宁可多跑一轮，也不能因为一次没带参数的请求把监控静默停掉。
                 return self._json({'ok': True,
-                                   'enabled': WATCHER.set_enabled(bool(body.get('enabled')))})
+                                   'enabled': WATCHER.set_enabled(bool(body.get('enabled', True)))})
             if name == 'watchinterval':
                 if WATCHER is None:
                     return self._err('监控引擎未启用')
-                return self._json({'ok': True,
-                                   'interval': WATCHER.set_interval(body.get('interval'))})
+                sec = WATCHER.set_interval(body.get('interval'))
+                _save_settings()          # 立刻落盘：重开软件不用再设一遍（自定义周期尤其需要）
+                return self._json({'ok': True, 'interval': sec})
             if name == 'watchrules':
                 if WATCHER is None:
                     return self._err('监控引擎未启用')

@@ -55,7 +55,10 @@ PUBLIC_FILES = (
 # 私密通道额外允许：账号表 + 用户配置 + 登录缓存（只放 json）
 PRIVATE_FILES = (
     'accounts.csv', '监控规则.json', '变量排序.json', '窗口位置.json',
-    '关闭方式.json', '渲染模式.json', '运行参数.json', '置顶站点.json', '登录缓存',
+    '关闭方式.json', '渲染模式.json', '运行参数.json', '置顶站点.json',
+    # 用户显式点的「暂停监控 / 开启监控」：运行状态，不是程序文件。
+    # 不放进白名单，私密包一旦带上它就会整包拒；放进 MAC_SKIP_DATA 则装完也不会被冲。
+    '监控启停.json', '登录缓存',
 )
 
 # ---- macOS 不接受被更新包覆盖的文件 ----------------------------------------
@@ -71,7 +74,7 @@ if sys.platform == 'darwin':
     MAC_SKIP_FILES = {'main.js'}
     MAC_SKIP_DATA = {'accounts.csv', '监控规则.json', '变量排序.json',
                      '窗口位置.json', '关闭方式.json', '渲染模式.json', '运行参数.json',
-                     '置顶站点.json'}
+                     '置顶站点.json', '监控启停.json'}
     MAC_SKIP_DIRS = ('登录缓存/',)
 else:
     MAC_SKIP_FILES = set()
