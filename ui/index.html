@@ -4275,11 +4275,12 @@
       : '<div class="phold">正在拉取「' + esc(HCUR.name) + '」的历史数据…<br><span style="font-size:12px;color:#8A9099">时间范围越长耗时越久（近 30 天约 20 秒），请稍候</span></div>';
     $('#histMeta').textContent = '';
     var hours = parseInt($('#hRange').value, 10) || 24;
-    /* 带上用户挑过的变量：刷新/切数据源后不能把这些变量丢了又退回默认 6 个。
-       没挑过时不传，后端按温度优先规则挑默认变量。 */
-    var qsVars = HSEL.length ? '&vars=' + encodeURIComponent(HSEL.join('|')) : '';
+    /* 不再带 vars= 只挑几个变量（v1.5.25 起）：一次把这台设备的全部变量拉回来
+       （平台 pageSize 按每个变量各算一套，多带变量不增加页数；实测 14 个变量同页各回
+       2000 点）。之后在搜索台点选任何变量都直接用已拉回的数据画，不再重新提交申请，
+       连点也不会撞平台限流。HSEL 仍保留：刷新/切数据源/换范围后还画你挑的那几条。 */
     api('/api/watchhist?account=' + encodeURIComponent(HCUR.acc)
-      + '&no=' + encodeURIComponent(HCUR.no) + '&hours=' + hours + '&src=' + src + qsVars)
+      + '&no=' + encodeURIComponent(HCUR.no) + '&hours=' + hours + '&src=' + src)
       .then(function (j) {
         if (!HCUR) return;
         if (!j || !j.ok) { body.innerHTML = '<div class="phold">' + esc((j && j.msg) || '历史数据获取失败') + '</div>'; return; }
@@ -4342,6 +4343,11 @@
       hvarCloseSearch();                    // 单选只画一条，收起清单让出折线图空间
     }
     var loaded = (HISTDATA && HISTDATA.series) ? Object.keys(HISTDATA.series) : [];
+    if (HISTDATA && HISTDATA.all_vars) {
+      /* 初次加载已把全部变量一次拉回（all_vars）：没数据的变量也算拉过了，
+         点选它只是先选中，不再为它单独发一次请求（那正是以前撞限流的来源）。 */
+      loaded = ((HISTDATA && HISTDATA.vars) || []).map(function (v) { return v.name; });
+    }
     var need = hvarNeed(loaded, HSEL);
     if (!need.length) { paintHist(); return; }
     histFetchNew(need);                   // 只拉新增，队列会把连点合并成一批
@@ -5855,6 +5861,7 @@
   window.onAccQ = onAccQ;      // 左侧「搜索账号」输入框（内联 oninput 只认 window 上的名字）
   window.watchToggleBtn = watchToggleBtn;
   window.histReload = histReload;
+  window.histPick = histPick;          // 回归测试：直接选中一台设备触发历史加载
   // 账号配置刷新（账号页保存后 / 定时指纹巡检都走它）——导出便于自动化验证
   window.loadAccounts = loadAccounts;
   window.checkAccCfg = checkAccCfg;

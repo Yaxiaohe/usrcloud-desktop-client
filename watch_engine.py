@@ -325,7 +325,7 @@ class WatchEngine:
         # 监控跑过一轮之后，点「开始截图」第一次就能全命中，不用再拉 47~94 发。
         self._pts_cache = R._PTS_CACHE   # acc|dev -> (取到的时间, 变量点定义)
         self._info_cache = {}        # acc|dev -> (取到的时间, 设备元信息)
-        self._hist_cache = {}        # (acc,no,hours,want) -> (取到的时间, 响应)
+        self._hist_cache = {}        # (acc,no,hours) -> (取到的时间, 响应；总是全变量)
         self._rec_val = {}          # (设备编号,变量) -> 已落盘的最新值（去重+心跳用，内存态）
         self._rec_ep = {}            # (设备编号,变量) -> 上次落盘墙钟时间(time.time()，心跳间隔判据)
         self._scope = None           # 巡检范围：None=全部账号，否则只巡这些账号（含站点过滤白名单）
@@ -1575,6 +1575,7 @@ class WatchEngine:
     HISTORY_URL = 'https://history.usr.cn:7002/history/cusdevice/dataPoint'
     PTS_TTL = DEF_TTL         # 变量点定义缓存时长（秒）；与轮询共用同一份缓存
     HIST_PAGE_SIZE = 2000     # 平台单页上限（实测 5000/10000 返回空）
+    HIST_MAX_DATA_POINTS = 20  # 单次历史请求最多带多少个变量（实测 20 个正常，21 个即 5144）
     HIST_MAX_PAGES = 25       # 最多翻 25 页 = 5 万点，覆盖分钟级设备 30 天
     HIST_CACHE_TTL = 90       # 同一设备同一范围的短期缓存（秒）
 
@@ -1915,28 +1916,31 @@ class WatchEngine:
         # 最大逼近 60 分钟 + 巡检周期（15 分钟一轮→60，25 分钟一轮→75）。
         # 折线图拿它当「不需要再找证据的缺口上限」——注意这是观测上限，不是心跳本身。
         hb_ms = int(self.state.get('interval', 900)) * 1000 + 60 * 60000
-        return {'ok': True, 'vars': [{'name': n, 'unit': ''} for n in order],
+        return {'ok': True, 'all_vars': True, 'vars': [{'name': n, 'unit': ''} for n in order],
                 'series': series, 'hours': hours, 'source': 'local',
                 'alive': self._alive_spans(dev_ts),
                 'run': self._alive_spans(run_ts), 'hb': hb_ms}
 
     def history(self, acc, dev_no, hours=24, want=None, max_vars=6):
         """按需拉某台设备的历史数据（折线图）。
-        want: 变量名列表；None/空 则取前 max_vars 个变量。
-        返回 {'ok':True, 'vars':[{name,unit}...], 'series':{name:[[ms,val]...]}, 'hours':h}
+        一次请求就把这台设备的全部变量都拉回来：平台分页按每个变量各算一套
+        （实测 pageSize=2000 时 14 个变量同页各回 2000 点），多带变量不增加页数、
+        不增加请求次数；之后在搜索台点任何变量都直接用已拉回的数据画，不再提交申请。
+        want / max_vars 仅为兼容旧调用保留，不参与平台请求（保存时按 want 筛，见 save_history）。
+        返回 {'ok':True, 'all_vars':True, 'vars':[{name,unit}...],
+              'series':{name:[[ms,val]...]}, 'hours':h}
         """
         try:
             hours = max(1, min(720, int(hours)))
         except (TypeError, ValueError):
             hours = 24
-        wkey = tuple(sorted(want)) if want else None
-        ckey = (acc, dev_no, hours, wkey)
+        ckey = (acc, dev_no, hours)
         # 短期缓存：同一设备同一范围 90s 内重复查看不重复拉平台（平台对连续
         # 大拉取会软限流——返回空列表，表现为「明明有数据却查不到」）
         c = self._hist_cache.get(ckey)
         if c and time.time() - c[0] < self.HIST_CACHE_TTL:
             return c[1]
-        res = self._history_fetch(acc, dev_no, hours, want, max_vars)
+        res = self._history_fetch(acc, dev_no, hours)
         has_data = any(res.get('series', {}).values())
         if has_data:
             self._hist_cache[ckey] = (time.time(), res)
@@ -1947,68 +1951,83 @@ class WatchEngine:
             return old
         return res
 
-    def _history_fetch(self, acc, dev_no, hours, want, max_vars):
+    def _history_fetch(self, acc, dev_no, hours):
         tok = self._token_for(acc)
         plst = self._point_defs(acc, dev_no, tok)
         meta = [{'name': p.get('name') or '', 'unit': (p.get('unit') or '').strip()}
                 for p in plst]
         if not plst:
             return {'ok': False, 'msg': '该设备没有变量定义', 'vars': [], 'series': {}}
-        if want:
-            wset = set(want)
-            sel = [p for p in plst if (p.get('name') or '') in wset][:max_vars]
-        else:
-            # 没指定变量时按排序规则优先挑：出水/进水/供水/回水温度先入选，
-            # 剩下的名额按平台原顺序补满。旧版直接 plst[:max_vars] 取前 6 个，
-            # 温度排在平台列表后面就被砍掉，折线图看不到任何温度曲线。
-            import varsort as VS
-            sel = VS.pick_top(plst, lambda p: p.get('name') or '', limit=max_vars)
-        if not sel:
-            return {'ok': True, 'vars': meta, 'series': {}, 'hours': hours}
+        # 全部变量都要拉回，但平台单次历史请求的 dataPoints 有上限：
+        # 实测 20 个正常、21 个起直接 5144（请求频率超限，全账号冷却 20 秒）。
+        # 所以按 HIST_MAX_DATA_POINTS 分批发、每批各自翻页，最后合并成一份全变量结果；
+        # 变量选择阶段不再提交任何申请。
         name_by_rel = {}
-        for p in sel:
-            if p.get('dataPointRelId') is not None:
-                name_by_rel[p.get('dataPointRelId')] = p.get('name') or ''
-        dps = [{'cusdeviceNo': dev_no, 'dataPointId': p.get('dataPointRelId')}
-               for p in sel if p.get('dataPointRelId') is not None]
+        dps = []
+        for p in plst:
+            rid = p.get('dataPointRelId')
+            if rid is None:
+                continue
+            name_by_rel[rid] = p.get('name') or ''
+            dps.append({'cusdeviceNo': dev_no, 'dataPointId': rid})
+        if not dps:
+            return {'ok': True, 'all_vars': True, 'vars': meta, 'series': {},
+                    'hours': hours}
         end = int(time.time() * 1000)
         start = end - hours * 3600 * 1000
-        # 分页拉全量：平台单页上限 2000 点（实测 5000/10000 返回空），
-        # 分钟级上报的设备 30 天约 3 万点，只取第 1 页会看不到更早的历史
         agg = {}                      # dataPointId -> [[time, value], ...]
-        page, empty_try = 1, 0
-        while page <= self.HIST_MAX_PAGES:
-            r = self._api(self.HISTORY_URL, {
-                'start': start, 'end': end, 'timeSort': 'desc',
-                'pageNo': page, 'pageSize': self.HIST_PAGE_SIZE, 'dataPoints': dps}, tok)
-            data = (r.get('data') or {})
-            got = 0
-            for x in (data.get('list') or []):
-                dp = x.get('dataPointId')
-                for it in (x.get('list') or []):
-                    if it.get('error') or it.get('time') is None:
-                        continue
-                    v = it.get('value')
-                    if v is None or str(v).strip() in ('', '-'):
-                        continue
-                    agg.setdefault(dp, []).append([it['time'], str(v)])
-                    got += 1
-            if got == 0:
-                # 空页可能是平台限流的瞬时行为：稍候重试同一页，再空才收工
-                empty_try += 1
-                if empty_try >= 2:
-                    break
-                time.sleep(0.8)
-                continue
-            empty_try = 0
-            page += 1
-            # 已取到所选范围的起点就不必再翻页了
-            if agg:
-                oldest = min(row[0] for rows in agg.values() for row in rows)
-                if oldest <= start + 60000:
-                    break
+        step = self.HIST_MAX_DATA_POINTS
+        for off in range(0, len(dps), step):
+            batch = dps[off:off + step]
+            batch_ids = set(d['dataPointId'] for d in batch)
+            # 分页拉全量：平台单页上限 2000 点/变量（实测 5000/10000 返回空），
+            # 单变量最多 25 页 = 5 万点，覆盖分钟级设备 30 天。
+            # 每组都带 total（该变量在这个时间段的点总数），按本批 total 的最大值算要翻几页：
+            # 旧版看「最小时间已到起点」就停，带上稀疏变量时会提前停、把密集变量截断。
+            page, empty_try = 1, 0
+            while page <= self.HIST_MAX_PAGES:
+                r = self._api(self.HISTORY_URL, {
+                    'start': start, 'end': end, 'timeSort': 'desc',
+                    'pageNo': page, 'pageSize': self.HIST_PAGE_SIZE, 'dataPoints': batch}, tok)
+                data = (r.get('data') or {})
+                got = 0
+                need_pages = 0            # 0 = 平台没给 total，退回按时间判是否到底
+                for x in (data.get('list') or []):
+                    dp = x.get('dataPointId')
+                    try:
+                        tot = int(x.get('total') or 0)
+                    except (TypeError, ValueError):
+                        tot = 0
+                    if tot > 0:
+                        need_pages = max(need_pages,
+                                         (tot + self.HIST_PAGE_SIZE - 1) // self.HIST_PAGE_SIZE)
+                    for it in (x.get('list') or []):
+                        if it.get('error') or it.get('time') is None:
+                            continue
+                        v = it.get('value')
+                        if v is None or str(v).strip() in ('', '-'):
+                            continue
+                        agg.setdefault(dp, []).append([it['time'], str(v)])
+                        got += 1
+                if got == 0:
+                    # 空页可能是平台限流的瞬时行为：稍候重试同一页，再空才收工
+                    empty_try += 1
+                    if empty_try >= 2:
+                        break
+                    time.sleep(0.8)
+                    continue
+                empty_try = 0
+                if need_pages:
+                    if page >= need_pages:
+                        break
+                else:
+                    oldest = min((row[0] for dp, rows in agg.items()
+                                  if dp in batch_ids for row in rows), default=end)
+                    if oldest <= start + 60000:
+                        break
+                page += 1
         series = {}
-        alive_ts = set()               # 全部已取变量的时刻并集（设备活着的证据）
+        alive_ts = set()               # 全部变量的时刻并集（设备活着的证据）
         for dp, rows in agg.items():
             nm = name_by_rel.get(dp)
             if not nm:
@@ -2018,17 +2037,18 @@ class WatchEngine:
             for row in rows:
                 alive_ts.add(row[0])
         # 平台按变量瘦身（值没变就不落点），单变量缺口不代表离线；
-        # 但只取了入选的那几个变量，并集是"尽力而为"的活着证据。
-        # 平台不补心跳，hb=0：并集静默就当成机器没开。
-        return {'ok': True, 'vars': meta, 'series': series, 'hours': hours,
-                'alive': self._alive_spans(alive_ts), 'hb': 0}
+        # 全变量并集就是最完整的活着证据。平台不补心跳，hb=0：并集静默就当成机器没开。
+        return {'ok': True, 'all_vars': True, 'vars': meta, 'series': series,
+                'hours': hours, 'alive': self._alive_spans(alive_ts), 'hb': 0}
 
     def save_history(self, acc, dev_no, hours=24, want=None, max_vars=6):
         """拉取历史数据并留档到本地：历史数据/历史数据_YYYY-MM.csv。
         按数据点时间所在月份分文件（一个月一个新表，避免单文件无限膨胀）；
         按「设备编号+变量+时间」去重，重复保存只写新行。
+        want 只决定写哪些变量：平台请求仍是 history() 的全变量一次拉回（命中缓存就不拉），
+        不再为保存单独提交一次只含选中变量的申请。
         返回 {'ok', 'saved', 'skipped', 'files', ...}"""
-        res = self.history(acc, dev_no, hours=hours, want=want, max_vars=max_vars)
+        res = self.history(acc, dev_no, hours=hours)
         if not res.get('ok'):
             return res
         known = self.device_state(acc, dev_no)
@@ -2049,9 +2069,12 @@ class WatchEngine:
         except Exception as e:
             return {'ok': False, 'msg': '创建目录失败: {}'.format(str(e)[:100]),
                     'saved': 0, 'skipped': 0, 'files': []}
-        # 展平 + 按月份分桶（以数据点自身时间决定归哪个表）
+        # 展平 + 按月份分桶（以数据点自身时间决定归哪个表）；want 只在本地筛
+        wset = set(want) if want else None
         buckets = {}
         for nm, rows in (res.get('series') or {}).items():
+            if wset is not None and nm not in wset:
+                continue
             for ms, val in rows:
                 try:
                     dt = datetime.fromtimestamp(int(ms) / 1000.0)
